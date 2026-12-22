@@ -276,6 +276,8 @@ fn find_crossings(cells: &[Vec<Cell>], slots: &[Slot]) -> Vec<Crossing> {
 /// The parsed crossword grid.
 #[derive(Debug, Clone)]
 pub struct Grid {
+    /// The text this grid was parsed from.
+    pub text: String,
     pub rows: usize,
     pub cols: usize,
     pub cells: Vec<Vec<Cell>>,
@@ -359,6 +361,7 @@ impl Grid {
         let crossings = find_crossings(&cells, &slots);
 
         Ok(Grid {
+            text: content.to_string(),
             rows,
             cols,
             cells,

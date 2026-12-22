@@ -1,5 +1,6 @@
 //! Branching search with explicit stack and mid-search splitting.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use orca_core::bitset::letters;
 use orca_core::dict::Dictionary;
 use orca_core::grid::{set_letter_in_grid_text, Grid, SlotPos};
 
+use crate::partition::PartitionSpec;
 use crate::propagate::{
     compute_letter_counts_at, compute_possible_letters_at, enforce_cell_symmetry,
     initial_propagate, propagate,
@@ -29,6 +31,9 @@ pub struct SearchConfig {
     /// transpose is fill-equivalent (see `Grid::has_diagonal_symmetry`); with
     /// arbitrary cells this prunes valid solutions.
     pub symmetry_break_cells: Option<(SlotPos, SlotPos)>,
+    /// Reject fills in which two entries share a substring of this length or longer
+    /// (0 = allow). Repeated words are always rejected.
+    pub disallow_shared_substring: usize,
     /// Split timeout in seconds (0 = disabled). When exceeded, remaining work
     /// at ALL stack frames is split into sub-partitions.
     pub split_timeout_secs: u64,
@@ -56,6 +61,7 @@ impl Default for SearchConfig {
             max_solutions: 0,
             progress_interval: 10_000,
             symmetry_break_cells: None,
+            disallow_shared_substring: 0,
             split_timeout_secs: 0,
             split_after_nodes: 0,
             crossing_scan_limit: 15,
@@ -84,11 +90,11 @@ fn validate_fill<'a>(
     state: &SolverState,
     lists: &'a WordLists,
     grid: &Grid,
-    disallow_shared_substring: usize,
+    config: &SearchConfig,
 ) -> Option<Vec<Option<&'a str>>> {
     let mut assignments: Vec<Option<&str>> = vec![None; grid.slots.len()];
-    let mut used_words = std::collections::HashSet::new();
-    let mut all_substrings: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut used_words = HashSet::new();
+    let mut all_substrings: HashSet<&str> = HashSet::new();
 
     for (slot_idx, slot) in grid.slots.iter().enumerate() {
         if !slot.constrained {
@@ -109,22 +115,15 @@ fn validate_fill<'a>(
             return None;
         }
 
-        // Shared substring check. Dedupe within the word first: an entry that
-        // repeats its own substring (e.g. TWENTYTWENTY) must not collide with
-        // itself — the constraint is between distinct entries.
-        if disallow_shared_substring > 0 {
-            let mut word_subs = std::collections::HashSet::new();
-            // A shared substring longer than k necessarily contains a shared
-            // k-letter window. Checking longer lengths adds no information.
-            if word_text.len() >= disallow_shared_substring {
-                for start in 0..=word_text.len() - disallow_shared_substring {
-                    word_subs.insert(&word_text[start..start + disallow_shared_substring]);
-                }
-            }
-            for sub in word_subs {
-                if !all_substrings.insert(sub) {
-                    return None;
-                }
+        // A shared substring longer than k contains a shared k-letter one, so only
+        // length k needs checking. Dedupe within the word first: the rule is between
+        // entries, and TWENTYTWENTY must not collide with itself.
+        let k = config.disallow_shared_substring;
+        if k > 0 && word_text.len() >= k {
+            let starts = 0..=word_text.len() - k;
+            let own: HashSet<&str> = starts.map(|start| &word_text[start..start + k]).collect();
+            if !own.into_iter().all(|sub| all_substrings.insert(sub)) {
+                return None;
             }
         }
     }
@@ -193,33 +192,24 @@ pub enum PrepareOutcome {
     NoSolutions,
 }
 
-/// A sub-partition created when a running partition exceeds its split timeout.
-pub struct SubPartition {
-    /// Complete grid text with all ancestor letters applied plus the split letter.
-    pub grid_text: String,
-    /// Human-readable description of the sub-partition path.
-    pub seed_desc: String,
-}
-
-/// Result of executing a single partition.
+/// How the search of a single grid went.
+#[derive(Default)]
 pub struct PartitionResult {
-    pub solutions: Vec<Solution>,
     pub stats: SolverStats,
     /// Whether this partition's own search ran to completion. Note that
     /// `exhausted: true` with non-empty `sub_partitions` means work remains:
     /// the split shed the rest of the tree into those sub-partitions.
     pub exhausted: bool,
     /// Sub-partitions created by mid-search splitting (empty if no split occurred).
-    pub sub_partitions: Vec<SubPartition>,
+    pub sub_partitions: Vec<PartitionSpec>,
 }
 
 impl PartitionResult {
-    fn empty() -> Self {
+    /// The result for a grid that has no fills.
+    fn no_solutions() -> Self {
         PartitionResult {
-            solutions: Vec::new(),
-            stats: SolverStats::default(),
             exhausted: true,
-            sub_partitions: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -245,18 +235,14 @@ fn setup<'d>(
 ///
 /// The result is deterministic given the same inputs, so distributed workers
 /// can reconstruct it independently.
-pub fn prepare_search(
-    grid: &Grid,
-    dict: &Dictionary,
-    disallow_shared_substring: usize,
-) -> PrepareOutcome {
+pub fn prepare_search(grid: &Grid, dict: &Dictionary, config: &SearchConfig) -> PrepareOutcome {
     let (state, graph, lists) = match setup(grid, dict) {
         Some(sg) => sg,
         None => return PrepareOutcome::NoSolutions,
     };
 
     if all_slots_assigned(&state, grid) {
-        match validate_fill(&state, &lists, grid, disallow_shared_substring) {
+        match validate_fill(&state, &lists, grid, config) {
             Some(assignments) => {
                 PrepareOutcome::TrivialSolution(format_solution(grid, &assignments))
             }
@@ -267,49 +253,37 @@ pub fn prepare_search(
     }
 }
 
-/// Solve a grid end-to-end: build constraint graph, propagate, and search.
+/// Find every fill of a grid.
 ///
-/// Self-contained entry point used by `solve_parallel` and the distributed worker.
-/// Pass `grid_text` to enable mid-search splitting when `config.split_timeout_secs > 0`.
+/// Self-contained: builds the constraint graph, propagates and searches. If
+/// `config` sets a split limit, a search that exceeds it returns the rest of its
+/// work as sub-partitions.
 pub fn solve_grid(
     grid: &Grid,
     dict: &Dictionary,
     config: &SearchConfig,
-    disallow_shared_substring: usize,
-    grid_text: Option<&str>,
-) -> PartitionResult {
+) -> (Vec<Solution>, PartitionResult) {
     let mut solutions = Vec::new();
-    let mut result = solve_grid_streaming(
-        grid,
-        dict,
-        config,
-        disallow_shared_substring,
-        grid_text,
-        &mut |solution| solutions.push(solution),
-    );
-    result.solutions = solutions;
-    result
+    let result = solve_grid_streaming(grid, dict, config, &mut |s| solutions.push(s));
+    (solutions, result)
 }
 
-/// Like [`solve_grid`], but passes each solution to `on_solution` as it is found
-/// instead of returning them all in `PartitionResult::solutions`.
+/// Like [`solve_grid`], but passes each solution to `on_solution` as it is found.
 pub fn solve_grid_streaming(
     grid: &Grid,
     dict: &Dictionary,
     config: &SearchConfig,
-    disallow_shared_substring: usize,
-    grid_text: Option<&str>,
     on_solution: &mut dyn FnMut(Solution),
 ) -> PartitionResult {
     let (mut state, graph, mut lists) = match setup(grid, dict) {
         Some(sg) => sg,
-        None => return PartitionResult::empty(),
+        None => return PartitionResult::no_solutions(),
     };
 
     // Apply symmetry constraint after initial propagation
     if let Some((ca, cb)) = config.symmetry_break_cells {
         if !enforce_cell_symmetry(&mut state, &graph, &lists, ca, cb) {
-            return PartitionResult::empty();
+            return PartitionResult::no_solutions();
         }
     }
 
@@ -322,15 +296,12 @@ pub fn solve_grid_streaming(
         &lists,
         grid,
         config,
-        disallow_shared_substring,
         &mut |grid, assignments| {
             on_solution(format_solution(grid, assignments));
         },
-        grid_text,
     );
 
     PartitionResult {
-        solutions: Vec::new(),
         stats: state.stats,
         exhausted: result,
         sub_partitions,
@@ -496,13 +467,12 @@ fn check_solution<F>(
     lists: &WordLists,
     grid: &Grid,
     config: &SearchConfig,
-    disallow_shared_substring: usize,
     on_solution: &mut F,
 ) -> bool
 where
     F: FnMut(&Grid, &[Option<&str>]),
 {
-    let assignments = match validate_fill(state, lists, grid, disallow_shared_substring) {
+    let assignments = match validate_fill(state, lists, grid, config) {
         Some(a) => a,
         None => {
             state.stats.rejected += 1;
@@ -533,24 +503,21 @@ struct SearchFrame {
 
 /// Core search loop (iterative with explicit stack to avoid stack overflow).
 ///
-/// When `grid_text` is `Some` and `config.split_timeout_secs > 0`, the search
-/// will split remaining work into sub-partitions after the timeout is exceeded.
+/// Returns whether it finished, and any work it split off for later.
 fn search<F>(
     state: &mut SolverState,
     graph: &ConstraintGraph,
     lists: &WordLists,
     grid: &Grid,
     config: &SearchConfig,
-    disallow_shared_substring: usize,
     on_solution: &mut F,
-    grid_text: Option<&str>,
-) -> (bool, Vec<SubPartition>)
+) -> (bool, Vec<PartitionSpec>)
 where
     F: FnMut(&Grid, &[Option<&str>]),
 {
     let mut stack: Vec<SearchFrame> = Vec::new();
     // Split timeout: None if disabled, cleared after the first split fires.
-    let mut split_deadline = if config.split_timeout_secs > 0 && grid_text.is_some() {
+    let mut split_deadline = if config.split_timeout_secs > 0 {
         Some((
             std::time::Duration::from_secs(config.split_timeout_secs),
             std::time::Instant::now(),
@@ -558,12 +525,8 @@ where
     } else {
         None
     };
-    let mut split_after_nodes = if grid_text.is_some() {
-        config.split_after_nodes
-    } else {
-        0
-    };
-    let mut sub_partitions: Vec<SubPartition> = Vec::new();
+    let mut split_after_nodes = config.split_after_nodes;
+    let mut sub_partitions: Vec<PartitionSpec> = Vec::new();
     let mut post_split = false;
 
     // Outer loop: at each iteration we've arrived at a new node to explore
@@ -587,7 +550,7 @@ where
                 state.stats.nodes % 1_000 == 0 && start.elapsed() >= timeout
             });
         if split_now {
-            sub_partitions = split_remaining_work(&mut stack, grid, grid_text.unwrap());
+            sub_partitions = split_remaining_work(&mut stack, grid);
             split_deadline = None;
             split_after_nodes = 0;
             post_split = true;
@@ -604,7 +567,7 @@ where
                 state.stats.backtracks += 1;
             } else if post_split {
                 // Post-split: emit sub-partitions instead of descending.
-                let (path_grid, path_desc) = build_path_grid(&stack, grid, grid_text.unwrap());
+                let (path_grid, path_desc) = build_path_grid(&stack, grid);
                 let (br_row, br_col) = grid.coords(b.cell);
                 emit_sub_partitions(
                     &mut sub_partitions,
@@ -633,14 +596,7 @@ where
             }
         } else {
             // Leaf: all constrained non-check-only domains are singletons
-            if check_solution(
-                state,
-                lists,
-                grid,
-                config,
-                disallow_shared_substring,
-                on_solution,
-            ) {
+            if check_solution(state, lists, grid, config, on_solution) {
                 // Unwind the entire stack
                 for frame in stack.iter().rev() {
                     if frame.child_trail_active {
@@ -718,8 +674,8 @@ where
 
 /// Build the path grid and description prefix from ancestor frames.
 /// Returns (path_grid, desc_prefix) where desc_prefix is "(...) + " or empty.
-fn build_path_grid(ancestors: &[SearchFrame], grid: &Grid, grid_text: &str) -> (String, String) {
-    let mut path_grid = grid_text.to_string();
+fn build_path_grid(ancestors: &[SearchFrame], grid: &Grid) -> (String, String) {
+    let mut path_grid = grid.text.clone();
     let mut desc_parts = Vec::new();
     for frame in ancestors {
         let (row, col) = grid.coords(frame.cell);
@@ -737,7 +693,7 @@ fn build_path_grid(ancestors: &[SearchFrame], grid: &Grid, grid_text: &str) -> (
 
 /// Emit sub-partitions for each letter in `letter_mask` at the given cell.
 fn emit_sub_partitions(
-    out: &mut Vec<SubPartition>,
+    out: &mut Vec<PartitionSpec>,
     path_grid: &str,
     path_desc: &str,
     row: usize,
@@ -748,7 +704,7 @@ fn emit_sub_partitions(
     for letter in letters(letter_mask) {
         let letter_char = (b'A' + letter as u8) as char;
         let sub_grid = set_letter_in_grid_text(path_grid, row, col, letter_char);
-        out.push(SubPartition {
+        out.push(PartitionSpec {
             grid_text: sub_grid,
             seed_desc: format!("{}({},{})={} [{}]", path_desc, row, col, letter_char, tag),
         });
@@ -762,11 +718,7 @@ fn emit_sub_partitions(
 /// sub-partition per remaining letter, then zeroes `remaining_letters`.
 /// After this, the worker has no branching left — it finishes only the
 /// single current leaf path and returns in seconds.
-fn split_remaining_work(
-    stack: &mut [SearchFrame],
-    grid: &Grid,
-    grid_text: &str,
-) -> Vec<SubPartition> {
+fn split_remaining_work(stack: &mut [SearchFrame], grid: &Grid) -> Vec<PartitionSpec> {
     let mut sub_partitions = Vec::new();
 
     for split_idx in 0..stack.len() {
@@ -776,7 +728,7 @@ fn split_remaining_work(
         }
         stack[split_idx].remaining_letters = 0;
 
-        let (path_grid, path_desc) = build_path_grid(&stack[..split_idx], grid, grid_text);
+        let (path_grid, path_desc) = build_path_grid(&stack[..split_idx], grid);
         let (row, col) = grid.coords(stack[split_idx].cell);
         emit_sub_partitions(
             &mut sub_partitions,
@@ -795,9 +747,16 @@ fn split_remaining_work(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     use crate::test_utils::test_dict;
+
+    /// Reject entries sharing `length` letters.
+    fn no_shared(length: usize) -> SearchConfig {
+        SearchConfig {
+            disallow_shared_substring: length,
+            ..SearchConfig::default()
+        }
+    }
 
     #[test]
     fn test_solve_grid_exhaustive() {
@@ -806,10 +765,10 @@ mod tests {
         let grid = Grid::parse(grid_str).unwrap();
         let config = SearchConfig::default();
 
-        let result = super::solve_grid(&grid, &dict, &config, 0, None);
+        let (solutions, result) = solve_grid(&grid, &dict, &config);
         assert!(result.exhausted, "Should exhaust the search space");
         // Every solution should have no duplicate words
-        for solution in &result.solutions {
+        for solution in &solutions {
             let words = &solution.words;
             let unique: HashSet<&str> = words.iter().map(|s| s.as_str()).collect();
             assert_eq!(
@@ -844,7 +803,7 @@ mod tests {
             },
         ];
 
-        let subs = split_remaining_work(&mut stack, &grid, grid_str);
+        let subs = split_remaining_work(&mut stack, &grid);
 
         // Should split at frame 0 (only frame with remaining_letters != 0)
         assert_eq!(
@@ -905,7 +864,7 @@ mod tests {
             },
         ];
 
-        let subs = split_remaining_work(&mut stack, &grid, grid_str);
+        let subs = split_remaining_work(&mut stack, &grid);
 
         assert_eq!(subs.len(), 2);
         assert_eq!(stack[1].remaining_letters, 0);
@@ -957,7 +916,7 @@ mod tests {
             },
         ];
 
-        let subs = split_remaining_work(&mut stack, &grid, grid_str);
+        let subs = split_remaining_work(&mut stack, &grid);
 
         // 2 from frame 0 + 3 from frame 1 = 5 total
         assert_eq!(subs.len(), 5, "Expected 5 sub-partitions from both frames");
@@ -1014,7 +973,7 @@ mod tests {
         let grid = Grid::parse(grid_str).unwrap();
         let mut stack: Vec<SearchFrame> = Vec::new();
 
-        let subs = split_remaining_work(&mut stack, &grid, grid_str);
+        let subs = split_remaining_work(&mut stack, &grid);
         assert!(
             subs.is_empty(),
             "Empty stack should produce no sub-partitions"
@@ -1032,7 +991,7 @@ mod tests {
             chosen_letter: 0,
         }];
 
-        let subs = split_remaining_work(&mut stack, &grid, grid_str);
+        let subs = split_remaining_work(&mut stack, &grid);
         assert!(
             subs.is_empty(),
             "No remaining letters should produce no sub-partitions"
@@ -1040,49 +999,19 @@ mod tests {
     }
 
     #[test]
-    fn test_solve_grid_with_split_enabled_matches_baseline() {
-        // Verify that enabling split timeout doesn't change search results
-        // when the search finishes before the timeout fires.
+    fn an_unused_split_timeout_changes_nothing() {
         let dict = test_dict();
-        let grid_str = "3 3\n...\n...\n...\n";
+        let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
+        let (expected, baseline) = solve_grid(&grid, &dict, &SearchConfig::default());
 
-        // Run without split
-        let config_nosplit = SearchConfig {
-            progress_interval: 0,
-            ..SearchConfig::default()
-        };
-        let baseline = super::solve_grid(
-            &Grid::parse(grid_str).unwrap(),
-            &dict,
-            &config_nosplit,
-            0,
-            None,
-        );
-
-        // Run with split enabled but long timeout (search finishes first)
-        let config_split = SearchConfig {
-            progress_interval: 0,
+        let config = SearchConfig {
             split_timeout_secs: 600,
             ..SearchConfig::default()
         };
-        let split_result = super::solve_grid(
-            &Grid::parse(grid_str).unwrap(),
-            &dict,
-            &config_split,
-            0,
-            Some(grid_str),
-        );
-
-        assert!(
-            split_result.sub_partitions.is_empty(),
-            "No split should occur when search finishes before timeout"
-        );
-        assert_eq!(
-            baseline.solutions.len(),
-            split_result.solutions.len(),
-            "Split-enabled search should find same solutions as baseline"
-        );
-        assert_eq!(baseline.exhausted, split_result.exhausted);
+        let (solutions, result) = solve_grid(&grid, &dict, &config);
+        assert!(result.sub_partitions.is_empty());
+        assert_eq!(solutions, expected);
+        assert_eq!(result.exhausted, baseline.exhausted);
     }
 
     #[test]
@@ -1093,12 +1022,12 @@ mod tests {
         // grid has no valid fill; the bug reported one invalid "solution".
         let dict = Dictionary::parse("ABC;50\nXXXX;50\n").unwrap();
         let grid = Grid::parse("4 3\n...\n.##\n.##\n.##\n").unwrap();
-        let result = super::solve_grid(&grid, &dict, &SearchConfig::default(), 0, None);
+        let (solutions, result) = solve_grid(&grid, &dict, &SearchConfig::default());
         assert!(result.exhausted);
         assert!(
-            result.solutions.is_empty(),
+            solutions.is_empty(),
             "conflicting singleton domains must yield no solutions, got {:?}",
-            result.solutions,
+            solutions,
         );
     }
 
@@ -1109,9 +1038,9 @@ mod tests {
         // itself, so a single-slot grid must still fill.
         let dict = Dictionary::parse("TWENTYTWENTY;50\n").unwrap();
         let grid = Grid::parse("1 12\n............\n").unwrap();
-        let result = super::solve_grid(&grid, &dict, &SearchConfig::default(), 6, None);
+        let (solutions, result) = solve_grid(&grid, &dict, &no_shared(6));
         assert!(result.exhausted);
-        assert_eq!(result.solutions.len(), 1);
+        assert_eq!(solutions.len(), 1);
     }
 
     #[test]
@@ -1120,30 +1049,22 @@ mod tests {
         // when the rule is on, and accepted when it is off.
         let dict = Dictionary::parse("ABCDEFG;50\nABCDEFH;50\n").unwrap();
         let grid = Grid::parse("2 7\n.......\n.......\n").unwrap();
-        let with_rule = super::solve_grid(&grid, &dict, &SearchConfig::default(), 6, None);
-        assert!(with_rule.exhausted);
-        assert!(with_rule.solutions.is_empty());
-        let without_rule = super::solve_grid(&grid, &dict, &SearchConfig::default(), 0, None);
-        assert_eq!(without_rule.solutions.len(), 2);
+        let (solutions, result) = solve_grid(&grid, &dict, &no_shared(6));
+        assert!(result.exhausted);
+        assert!(solutions.is_empty());
+        let (solutions, _) = solve_grid(&grid, &dict, &no_shared(0));
+        assert_eq!(solutions.len(), 2);
     }
-}
-
-#[cfg(test)]
-mod substring_window_tests {
-    use super::*;
 
     #[test]
     fn minimum_window_matches_shared_substring_boundary() {
         let dict = Dictionary::parse("ABCDEFG;1\nBCDEFGH;1\n").unwrap();
         let grid = Grid::parse("2 7\n.......\n.......\n").unwrap();
         for minimum in 0..=9 {
-            let result = solve_grid(&grid, &dict, &SearchConfig::default(), minimum, None);
+            let (solutions, result) = solve_grid(&grid, &dict, &no_shared(minimum));
             assert!(result.exhausted);
-            assert_eq!(
-                result.solutions.len(),
-                if (1..=6).contains(&minimum) { 0 } else { 2 },
-                "minimum {minimum}"
-            );
+            let expected = if (1..=6).contains(&minimum) { 0 } else { 2 };
+            assert_eq!(solutions.len(), expected, "minimum {minimum}");
         }
     }
 }

@@ -101,8 +101,8 @@ mod tests {
         // keeps the shared one. Only the 3 fills that repeat a word are invalid.
         let dict = test_dict();
         let grid = Grid::parse("3 3\nC..\n###\n...\n").unwrap();
-        let result = solve_grid(&grid, &dict, &SearchConfig::default(), 0, None);
-        assert_eq!(result.solutions.len(), 3 * 16 - 3);
-        assert!(result.solutions.iter().all(|s| s.words[0] != s.words[1]));
+        let (solutions, _) = solve_grid(&grid, &dict, &SearchConfig::default());
+        assert_eq!(solutions.len(), 3 * 16 - 3);
+        assert!(solutions.iter().all(|s| s.words[0] != s.words[1]));
     }
 }

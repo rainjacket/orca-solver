@@ -23,13 +23,9 @@ fn mid_search_split_preserves_solution_set() {
     };
 
     // Baseline: exhaustive search without splitting.
-    let baseline = solve_grid(&grid, &dict, &quiet, 0, None);
+    let (solutions, baseline) = solve_grid(&grid, &dict, &quiet);
     assert!(baseline.exhausted);
-    let baseline_set: HashSet<String> = baseline
-        .solutions
-        .iter()
-        .map(|s| s.grid_text.clone())
-        .collect();
+    let baseline_set: HashSet<String> = solutions.into_iter().map(|s| s.grid_text).collect();
     assert_eq!(baseline_set.len(), 4, "fixture has 4 known solutions");
 
     // Split almost immediately: the parent finishes only its current path and
@@ -38,7 +34,7 @@ fn mid_search_split_preserves_solution_set() {
         split_after_nodes: 2,
         ..quiet.clone()
     };
-    let split = solve_grid(&grid, &dict, &split_config, 0, Some(&grid_text));
+    let (solutions, split) = solve_grid(&grid, &dict, &split_config);
     assert!(
         !split.sub_partitions.is_empty(),
         "split must fire and produce sub-partitions"
@@ -46,18 +42,12 @@ fn mid_search_split_preserves_solution_set() {
 
     // The parent's solutions plus every sub-partition's solutions must equal
     // the baseline set exactly.
-    let mut combined: HashSet<String> = split
-        .solutions
-        .iter()
-        .map(|s| s.grid_text.clone())
-        .collect();
+    let mut combined: HashSet<String> = solutions.into_iter().map(|s| s.grid_text).collect();
     for sp in &split.sub_partitions {
         let sp_grid = Grid::parse(&sp.grid_text).expect("parse sub-partition");
-        let sp_result = solve_grid(&sp_grid, &dict, &quiet, 0, None);
-        assert!(sp_result.exhausted);
-        for s in sp_result.solutions {
-            combined.insert(s.grid_text);
-        }
+        let (solutions, result) = solve_grid(&sp_grid, &dict, &quiet);
+        assert!(result.exhausted);
+        combined.extend(solutions.into_iter().map(|s| s.grid_text));
     }
     assert_eq!(
         baseline_set, combined,

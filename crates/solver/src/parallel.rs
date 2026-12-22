@@ -12,9 +12,8 @@ use crate::partition::{generate_partitions, PartitionSpec};
 use crate::search::{solve_grid_streaming, SearchConfig, Solution};
 use crate::stats::SolverStats;
 
-/// Parallel search result containing solutions and merged stats.
+/// How a parallel search went.
 pub struct ParallelResult {
-    pub solutions: Vec<Solution>,
     /// Merged stats from all threads.
     pub stats: SolverStats,
     /// Whether search was exhaustive or stopped early.
@@ -95,7 +94,7 @@ impl WorkQueue {
         }
     }
 
-    fn add(&self, specs: impl Iterator<Item = PartitionSpec>) {
+    fn add(&self, specs: Vec<PartitionSpec>) {
         self.lock().waiting.extend(specs);
         self.changed.notify_all();
     }
@@ -128,41 +127,28 @@ impl Drop for FinishGuard<'_> {
 
 /// Run parallel search with partition splitting.
 ///
-/// Self-contained: parses the grid, generates partitions, then searches
-/// them on `num_threads` threads.
+/// Generates partitions, then searches them on `num_threads` threads.
 pub fn solve_parallel(
-    grid_text: &str,
+    grid: &Grid,
     dict: &Dictionary,
     config: &SearchConfig,
     num_threads: usize,
-    disallow_shared_substring: usize,
-) -> ParallelResult {
+) -> (Vec<Solution>, ParallelResult) {
     let solutions = Mutex::new(Vec::new());
-    let result = solve_parallel_streaming(
-        grid_text,
-        dict,
-        config,
-        num_threads,
-        disallow_shared_substring,
-        None,
-        &|solution| solutions.lock().unwrap().push(solution),
-    );
-    ParallelResult {
-        solutions: solutions.into_inner().unwrap(),
-        ..result
-    }
+    let result = solve_parallel_streaming(grid, dict, config, num_threads, None, &|solution| {
+        solutions.lock().unwrap().push(solution)
+    });
+    (solutions.into_inner().unwrap(), result)
 }
 
-/// Like [`solve_parallel`], but passes each solution to `on_solution` as it is found
-/// instead of returning them all in `ParallelResult::solutions`. `on_solution` is
-/// called from the search threads, possibly at the same time. `progress` can be
-/// watched from another thread.
+/// Like [`solve_parallel`], but passes each solution to `on_solution` as it is found.
+/// `on_solution` is called from the search threads, possibly at the same time.
+/// `progress` can be watched from another thread.
 pub fn solve_parallel_streaming(
-    grid_text: &str,
+    grid: &Grid,
     dict: &Dictionary,
     config: &SearchConfig,
     num_threads: usize,
-    disallow_shared_substring: usize,
     progress: Option<&ParallelProgress>,
     on_solution: &(dyn Fn(Solution) + Sync),
 ) -> ParallelResult {
@@ -170,26 +156,9 @@ pub fn solve_parallel_streaming(
     let mut stats = SolverStats::default();
     stats.start();
 
-    if let Err(e) = Grid::parse(grid_text) {
-        eprintln!("[parallel] Failed to parse grid: {}", e);
-        return ParallelResult {
-            solutions: vec![],
-            stats,
-            // Nothing was searched; claiming exhaustion here would be false.
-            exhausted: false,
-        };
-    }
-
     // For local parallel, cap at ~16x threads: enough for good load balancing
     // without excessive partition generation overhead.
-    let specs = generate_partitions(
-        grid_text,
-        dict,
-        config,
-        disallow_shared_substring,
-        num_threads * 16,
-        None,
-    );
+    let specs = generate_partitions(grid, dict, config, num_threads * 16, None);
     if let Some(p) = progress {
         p.total_partitions
             .store(specs.len() as u64, Ordering::Relaxed);
@@ -222,34 +191,20 @@ pub fn solve_parallel_streaming(
                 incomplete.store(true, Ordering::Relaxed);
                 continue;
             }
-            let part_grid = match Grid::parse(&spec.grid_text) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("[parallel] Failed to parse partition: {}", e);
-                    incomplete.store(true, Ordering::Relaxed);
-                    continue;
-                }
-            };
+            let part_grid = Grid::parse(&spec.grid_text).expect("a partition is a valid grid");
             describe(thread, &spec.seed_desc);
 
-            let result = solve_grid_streaming(
-                &part_grid,
-                dict,
-                &config,
-                disallow_shared_substring,
-                (config.split_timeout_secs > 0).then_some(spec.grid_text.as_str()),
-                &mut |solution| {
-                    // Each partition applies the cap to itself only.
-                    if found.fetch_add(1, Ordering::Relaxed) >= cap {
-                        incomplete.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    if let Some(p) = progress {
-                        p.total_solutions.fetch_add(1, Ordering::Relaxed);
-                    }
-                    on_solution(solution);
-                },
-            );
+            let result = solve_grid_streaming(&part_grid, dict, &config, &mut |solution| {
+                // Each partition applies the cap to itself only.
+                if found.fetch_add(1, Ordering::Relaxed) >= cap {
+                    incomplete.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if let Some(p) = progress {
+                    p.total_solutions.fetch_add(1, Ordering::Relaxed);
+                }
+                on_solution(solution);
+            });
 
             if let Some(p) = progress {
                 p.total_partitions
@@ -258,11 +213,7 @@ pub fn solve_parallel_streaming(
                 p.total_nodes
                     .fetch_add(result.stats.nodes, Ordering::Relaxed);
             }
-            queue.add(result.sub_partitions.into_iter().map(|sub| PartitionSpec {
-                grid_text: sub.grid_text,
-                seed_desc: sub.seed_desc,
-                seed_cells: vec![],
-            }));
+            queue.add(result.sub_partitions);
             if !result.exhausted {
                 incomplete.store(true, Ordering::Relaxed);
             }
@@ -281,7 +232,6 @@ pub fn solve_parallel_streaming(
     merged.start_time = stats.start_time;
     merged.solutions = found.into_inner().min(cap);
     ParallelResult {
-        solutions: Vec::new(),
         stats: merged,
         exhausted: !incomplete.into_inner(),
     }
@@ -297,10 +247,10 @@ mod tests {
     /// 3x3 fixture with known solutions: TIN/ACE/PET (columns TAP/ICE/NET)
     /// and its transpose. All six words are distinct, so both fills pass the
     /// duplicate check.
-    fn fixture() -> (&'static str, Dictionary) {
-        let grid_text = "3 3\n...\n...\n...\n";
+    fn fixture() -> (Grid, Dictionary) {
+        let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = Dictionary::parse("TIN;50\nACE;50\nPET;50\nTAP;50\nICE;50\nNET;50\n").unwrap();
-        (grid_text, dict)
+        (grid, dict)
     }
 
     fn quiet_config() -> SearchConfig {
@@ -312,37 +262,36 @@ mod tests {
 
     #[test]
     fn test_parallel_matches_sequential() {
-        let (grid_text, dict) = fixture();
-        let grid = Grid::parse(grid_text).unwrap();
-        let seq = solve_grid(&grid, &dict, &quiet_config(), 0, None);
+        let (grid, dict) = fixture();
+        let (seq_solutions, seq) = solve_grid(&grid, &dict, &quiet_config());
         assert!(seq.exhausted);
-        assert!(seq.solutions.len() >= 2, "fixture must have solutions");
+        assert!(seq_solutions.len() >= 2, "fixture must have solutions");
 
-        let par = solve_parallel(grid_text, &dict, &quiet_config(), 2, 0);
+        let (par_solutions, par) = solve_parallel(&grid, &dict, &quiet_config(), 2);
         assert!(par.exhausted);
-        let seq_set: HashSet<&str> = seq.solutions.iter().map(|s| s.grid_text.as_str()).collect();
-        let par_set: HashSet<&str> = par.solutions.iter().map(|s| s.grid_text.as_str()).collect();
+        let seq_set: HashSet<&str> = seq_solutions.iter().map(|s| s.grid_text.as_str()).collect();
+        let par_set: HashSet<&str> = par_solutions.iter().map(|s| s.grid_text.as_str()).collect();
         assert_eq!(seq_set, par_set);
     }
 
     #[test]
     fn test_parallel_solution_cap_is_exact_and_not_exhausted() {
-        let (grid_text, dict) = fixture();
+        let (grid, dict) = fixture();
         // The fixture has at least two solutions; capping at one must return
         // exactly one and must not claim the space was exhausted.
         let config = SearchConfig {
             max_solutions: 1,
             ..quiet_config()
         };
-        let par = solve_parallel(grid_text, &dict, &config, 2, 0);
-        assert_eq!(par.solutions.len(), 1);
+        let (par_solutions, par) = solve_parallel(&grid, &dict, &config, 2);
+        assert_eq!(par_solutions.len(), 1);
         assert!(!par.exhausted);
     }
 
     #[test]
     #[should_panic(expected = "a scoped thread panicked")]
     fn a_panicking_thread_does_not_hang_the_others() {
-        let (grid_text, dict) = fixture();
+        let (grid, dict) = fixture();
         let progress = ParallelProgress::new(3);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -351,7 +300,7 @@ mod tests {
                 }
             });
             let config = quiet_config();
-            solve_parallel_streaming(grid_text, &dict, &config, 3, 0, Some(&progress), &|_| {
+            solve_parallel_streaming(&grid, &dict, &config, 3, Some(&progress), &|_| {
                 panic!("callback failed")
             });
         });
@@ -359,16 +308,15 @@ mod tests {
 
     #[test]
     fn cancelled_searches_stop_and_are_not_exhausted() {
-        let (grid_text, dict) = fixture();
+        let (grid, dict) = fixture();
         let config = SearchConfig {
             cancel: Some(Arc::new(AtomicBool::new(true))),
             ..quiet_config()
         };
-        let par = solve_parallel(grid_text, &dict, &config, 2, 0);
-        assert!(!par.exhausted && par.solutions.is_empty());
-        let grid = Grid::parse(grid_text).unwrap();
-        let seq = solve_grid(&grid, &dict, &config, 0, None);
-        assert!(!seq.exhausted && seq.solutions.is_empty());
+        let (par_solutions, par) = solve_parallel(&grid, &dict, &config, 2);
+        assert!(!par.exhausted && par_solutions.is_empty());
+        let (seq_solutions, seq) = solve_grid(&grid, &dict, &config);
+        assert!(!seq.exhausted && seq_solutions.is_empty());
         assert_eq!(seq.stats.nodes, 0);
     }
 }
