@@ -3,6 +3,7 @@
 //! storage owns intersection strategy; snapshots and scheduling stay here.
 
 use crate::constraint::ConstraintGraph;
+use orca_core::dict::LengthBucket;
 use orca_core::grid::Grid;
 
 use crate::search::CellSymInfo;
@@ -12,11 +13,22 @@ use crate::word_lists::WordLists;
 /// Bitmask with bits 0..25 set — represents "all 26 letters possible".
 const ALL_LETTERS_MASK: u32 = (1 << 26) - 1;
 
-/// Cutoff for standalone discovery and exact heuristic counts (without witnesses).
-const STANDALONE_ITERATION_THRESHOLD: u32 = 2000;
-/// Propagation discovery uses cached witnesses above this count. Standalone
-/// discovery and exact heuristic counts keep their independent 2,000 cutoff.
-const PROPAGATION_ITERATION_THRESHOLD: u32 = 512;
+// Reading candidates one by one costs time per candidate, while bitset checks cost
+// time per 64-word block of the slot's list. Lists vary from one block to hundreds,
+// so these cutoffs are candidates per block. Search time is nearly flat around both:
+// 1.5 to 3 for propagation and 2 to 6 for counting are within about 1%.
+
+/// Up to this density, propagation reads candidates; above it, it uses witnesses.
+const PROPAGATION_WORDS_PER_BLOCK: usize = 2;
+/// The same for exact letter counts and standalone discovery, which need more
+/// bitset work because they have no witnesses.
+const COUNTING_WORDS_PER_BLOCK: usize = 4;
+
+/// Whether `count` candidates of a slot using `bucket` are few enough to read.
+#[inline]
+fn few_candidates(count: u32, bucket: &LengthBucket, words_per_block: usize) -> bool {
+    count as usize <= words_per_block * bucket.all.blocks().len()
+}
 
 /// Propagate arc consistency (AC-3) from one changed slot.
 ///
@@ -176,7 +188,7 @@ fn propagate_inner(
 fn discover_crossing_letters(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    bucket: &orca_core::dict::LengthBucket,
+    bucket: &LengthBucket,
     slot_id: usize,
     last_applied_letters: &[u32],
 ) -> [u32; MAX_SLOT_LEN] {
@@ -190,7 +202,11 @@ fn discover_crossing_letters(
         possible_at_pos[pos_in_this] &= last_applied_letters[crossing_idx * 2 + is_slot_a as usize];
     }
 
-    let use_witnesses = state.domains[slot_id].count() > PROPAGATION_ITERATION_THRESHOLD;
+    let use_witnesses = !few_candidates(
+        state.domains[slot_id].count(),
+        bucket,
+        PROPAGATION_WORDS_PER_BLOCK,
+    );
     if use_witnesses {
         for &(crossing_idx, is_slot_a) in &graph.neighbors[slot_id] {
             let (_, pos, _) = graph.crossing_info(crossing_idx, is_slot_a);
@@ -222,12 +238,12 @@ fn discover_crossing_letters(
 }
 
 /// Discover letters at all requested crossing positions in one pass over words.
-/// Used for propagation domains of at most PROPAGATION_ITERATION_THRESHOLD.
+/// Used for propagation domains within PROPAGATION_WORDS_PER_BLOCK.
 /// Requested positions are overwritten; other positions retain their bounds.
 #[inline]
 fn batch_compute_possible_letters(
     domain: &crate::state::SlotDomain,
-    bucket: &orca_core::dict::LengthBucket,
+    bucket: &LengthBucket,
     positions_needed: u32,
     out: &mut [u32; MAX_SLOT_LEN],
 ) {
@@ -263,17 +279,17 @@ fn batch_compute_possible_letters(
 /// Compute per-letter counts at a single position in a slot's domain.
 ///
 /// Returns a `[u32; 26]` array where entry `i` is the number of candidate words
-/// that have letter `i` (A=0) at position `pos`. For small domains
-/// (≤STANDALONE_ITERATION_THRESHOLD), iterates candidates directly. For large domains,
-/// uses bitset intersection (`count_intersection`) which also returns exact counts.
+/// that have letter `i` (A=0) at position `pos`. Sparse domains
+/// (within COUNTING_WORDS_PER_BLOCK) iterate candidates directly. Others
+/// use bitset intersection (`count_intersection`) which also returns exact counts.
 #[inline]
 pub fn compute_letter_counts_at(
     domain: &crate::state::SlotDomain,
-    bucket: &orca_core::dict::LengthBucket,
+    bucket: &LengthBucket,
     pos: usize,
 ) -> [u32; 26] {
     let mut counts = [0u32; 26];
-    if domain.count() <= STANDALONE_ITERATION_THRESHOLD {
+    if few_candidates(domain.count(), bucket, COUNTING_WORDS_PER_BLOCK) {
         let word_len = bucket.word_len();
         let word_bytes = &bucket.word_bytes;
         // `for_each` walks block by block, without the flattened iterator's
@@ -294,16 +310,16 @@ pub fn compute_letter_counts_at(
 /// Returns a u32 bitmask where bit `i` is set if letter `i` (A=0) appears at
 /// `pos` in at least one candidate word in the domain.
 ///
-/// Standalone discovery has no persistent cache: domains up to 2,000 iterate
-/// candidates directly; larger domains use per-letter bitset intersection.
+/// Standalone discovery has no persistent cache: sparse domains
+/// iterate candidates directly; others use per-letter bitset intersection.
 #[inline]
 pub fn compute_possible_letters_at(
     domain: &orca_core::bitset::BitSet,
     count: u32,
-    bucket: &orca_core::dict::LengthBucket,
+    bucket: &LengthBucket,
     pos: usize,
 ) -> u32 {
-    if count <= STANDALONE_ITERATION_THRESHOLD {
+    if few_candidates(count, bucket, COUNTING_WORDS_PER_BLOCK) {
         let word_len = bucket.word_len();
         let word_bytes = &bucket.word_bytes;
         let mut letters = 0u32;
@@ -371,7 +387,7 @@ fn remove_letters_from_domain(
     state: &mut SolverState,
     slot_id: usize,
     pos: usize,
-    bucket: &orca_core::dict::LengthBucket,
+    bucket: &LengthBucket,
     removed: u32,
 ) -> bool {
     state.save_domain(slot_id);
@@ -671,7 +687,11 @@ mod cached_mask_tests {
                 domain = bucket.all.clone();
                 letters.fill(ALL_LETTERS_MASK); // New propagation call after backtracking.
             }
-            assert!(domain.count_ones() > STANDALONE_ITERATION_THRESHOLD);
+            assert!(!few_candidates(
+                domain.count_ones(),
+                bucket,
+                COUNTING_WORDS_PER_BLOCK
+            ));
             for pos in 0..3 {
                 letters[pos] = witnesses[pos].letters(&domain, bucket, pos, letters[pos]);
             }
@@ -826,7 +846,8 @@ mod propagation_cache_tests {
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
         let root = state.domains.clone();
         let bucket = dict.bucket(3).unwrap();
-        for count in [513, 512, 1, 512, 513] {
+        let cutoff = PROPAGATION_WORDS_PER_BLOCK * bucket.all.blocks().len();
+        for count in [600, cutoff + 1, cutoff, 1, cutoff, cutoff + 1, 600] {
             state.push_level();
             state.save_domain(0);
             let mut subset = bucket.all.clone();
