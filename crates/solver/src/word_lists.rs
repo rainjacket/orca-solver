@@ -11,26 +11,34 @@ use std::borrow::Cow;
 use orca_core::dict::{Dictionary, WordList};
 use orca_core::grid::Grid;
 
-use crate::state::SolverState;
+use crate::state::{SlotDomain, SolverState};
 
 /// Compact a slot once at most 1/3 of its list survives. On partitions of an empty
 /// 15x15 grid, 2 to 4 are equally fast (about 30% faster than never compacting);
 /// lower values cost memory and setup time, higher ones leave speed unused.
 const MIN_SHRINK: usize = 3;
 
-pub(crate) struct WordLists<'d>(Vec<Option<Cow<'d, WordList>>>);
+pub(crate) struct WordLists<'d>(Vec<Cow<'d, WordList>>);
 
 impl<'d> WordLists<'d> {
-    /// Every slot uses the dictionary's list for its length.
+    /// Every slot uses the dictionary's list for its length, if there is one.
     pub(crate) fn new(grid: &Grid, dict: &'d Dictionary) -> Self {
-        let list = |len| dict.word_list(len).map(Cow::Borrowed);
+        let list = |len| match dict.word_list(len) {
+            Some(list) => Cow::Borrowed(list),
+            None => Cow::Owned(WordList::new(len, Vec::new())),
+        };
         WordLists(grid.slots.iter().map(|slot| list(slot.len)).collect())
     }
 
-    /// The list for a slot, or `None` if no word has its length.
     #[inline]
-    pub(crate) fn get(&self, slot_id: usize) -> Option<&WordList> {
-        self.0[slot_id].as_deref()
+    pub(crate) fn get(&self, slot_id: usize) -> &WordList {
+        &self.0[slot_id]
+    }
+
+    /// For each slot, a domain holding its whole list.
+    pub(crate) fn domains(&self) -> Vec<SlotDomain> {
+        let full = |list: &Cow<WordList>| SlotDomain::new(list.all.clone());
+        self.0.iter().map(full).collect()
     }
 
     /// Give each slot that has lost most of its list a list of its own.
@@ -39,13 +47,12 @@ impl<'d> WordLists<'d> {
     pub(crate) fn compact(&mut self, state: &mut SolverState) {
         debug_assert!(state.trail.is_empty(), "saved domains use the old ids");
         for (list, domain) in self.0.iter_mut().zip(&mut state.domains) {
-            let Some(old) = list else { continue };
-            if domain.count() as usize * MIN_SHRINK > old.words.len() {
+            if domain.count() as usize * MIN_SHRINK > list.words.len() {
                 continue;
             }
-            let new = old.subset(domain.candidates());
+            let new = list.subset(domain.candidates());
             domain.renumber(&new);
-            *list = Some(Cow::Owned(new));
+            *list = Cow::Owned(new);
         }
         // Cached supporting words are ids in the old lists.
         state.prop_witnesses.clear();
@@ -62,7 +69,7 @@ mod tests {
 
     fn words(lists: &WordLists, state: &SolverState) -> Vec<Vec<String>> {
         let slot_words = |(slot, domain): (usize, &crate::state::SlotDomain)| {
-            let list = lists.get(slot).unwrap();
+            let list = lists.get(slot);
             let ids = domain.iter_candidates();
             ids.map(|id| list.words[id].clone()).collect()
         };
@@ -84,7 +91,7 @@ mod tests {
 
         let mut compacted = 0;
         for (slot, kept) in before.iter().enumerate() {
-            let len = lists.get(slot).unwrap().words.len();
+            let len = lists.get(slot).words.len();
             if kept.len() * MIN_SHRINK <= 16 {
                 assert_eq!(len, kept.len());
                 compacted += 1;
@@ -101,8 +108,8 @@ mod tests {
         // keeps the shared one. Only the 3 fills that repeat a word are invalid.
         let dict = test_dict();
         let grid = Grid::parse("3 3\nC..\n###\n...\n").unwrap();
-        let result = solve_grid(&grid, &dict, &SearchConfig::default(), 0, None);
-        assert_eq!(result.solutions.len(), 3 * 16 - 3);
-        assert!(result.solutions.iter().all(|s| s.words[0] != s.words[1]));
+        let (solutions, _) = solve_grid(&grid, &dict, &SearchConfig::default());
+        assert_eq!(solutions.len(), 3 * 16 - 3);
+        assert!(solutions.iter().all(|s| s.words[0] != s.words[1]));
     }
 }

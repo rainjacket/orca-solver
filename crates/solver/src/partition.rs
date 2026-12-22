@@ -6,32 +6,51 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
 
+use orca_core::bitset::letters;
 use orca_core::dict::Dictionary;
 use orca_core::grid::{set_cell_in_grid_text, Grid, SlotPos};
 
-use crate::propagate::{enforce_cell_symmetry, propagate_from_slots};
-use crate::search::{
-    prepare_search, select_branch, BranchPoint, PrepareOutcome, PreparedSearch, SearchConfig,
-};
-use crate::state::{PackedDomains, SolverState, Trail};
-use crate::word_lists::WordLists;
+use crate::branch::select_branch;
+use crate::search::{prepare_search, PrepareOutcome, PreparedSearch, SearchConfig};
+use crate::state::{PackedDomains, SolverState};
 
-/// A cell seeded during partition splitting.
-#[derive(Debug, Clone)]
-pub struct SeedCell {
-    pub row: usize,
-    pub col: usize,
-    pub letter: char,
-}
-
-/// A partition specification: a seeded grid text and human-readable description.
+/// Part of a search: a grid with some cells filled in, and what they are.
 pub struct PartitionSpec {
-    /// Grid text with seeded letters at crossing cells.
+    /// Text of the grid with the seeds applied.
     pub grid_text: String,
     /// Human-readable description of the seeds, e.g. "(0,3)=A (1,2)=B".
     pub seed_desc: String,
-    /// Cells seeded during partition splitting.
-    pub seed_cells: Vec<SeedCell>,
+}
+
+impl PartitionSpec {
+    /// A grid with nothing seeded yet.
+    pub(crate) fn root(grid: &Grid) -> Self {
+        PartitionSpec {
+            grid_text: grid.text.clone(),
+            seed_desc: String::new(),
+        }
+    }
+
+    /// A grid searched in one piece.
+    fn whole(grid: &Grid) -> Self {
+        PartitionSpec {
+            seed_desc: "all".to_string(),
+            ..Self::root(grid)
+        }
+    }
+
+    /// This partition with one more cell limited to the letters in a mask.
+    pub(crate) fn seed(&self, (row, col): (usize, usize), mask: u32) -> Self {
+        let mut token: String = letters(mask).map(|l| (b'A' + l as u8) as char).collect();
+        if token.len() > 1 {
+            token = format!("[{token}]");
+        }
+        let sep = if self.seed_desc.is_empty() { "" } else { " " };
+        PartitionSpec {
+            grid_text: set_cell_in_grid_text(&self.grid_text, row, col, &token),
+            seed_desc: format!("{}{sep}({row},{col})={token}", self.seed_desc),
+        }
+    }
 }
 
 /// Default maximum number of partitions for priority-queue splitting.
@@ -40,7 +59,7 @@ pub const DEFAULT_MAX_PARTITIONS: usize = 10_000;
 /// Estimate remaining search work as sum of log2(domain_size) over undecided
 /// slots. Approximates log of the search tree size. Used only to prioritize
 /// which partition to split next (biggest estimated tree = split first).
-fn partition_weight(state: &crate::state::SolverState, grid: &Grid) -> f64 {
+fn partition_weight(state: &SolverState, grid: &Grid) -> f64 {
     grid.slots
         .iter()
         .enumerate()
@@ -57,9 +76,7 @@ struct QueueEntry {
     parent: Rc<PackedDomains>,
     /// The branch that led from the parent to here. `None` for the root.
     restriction: Option<Restriction>,
-    grid_text: String,
-    seed_desc: String,
-    seed_cells: Vec<SeedCell>,
+    spec: PartitionSpec,
 }
 
 /// A branching cell limited to some letters, in both slots that cross there.
@@ -99,129 +116,94 @@ impl Ord for QueueEntry {
 /// Applies the same symmetry constraint as the search (`config.symmetry_break_cells`),
 /// so no partition is spent on a branch that every worker would discard at once.
 ///
-/// If `prepared` is provided, reuses the already-computed search state.
-/// Otherwise, parses the grid and runs `prepare_search` internally.
+/// Returns the whole grid as one partition if there is nothing to split.
 pub fn generate_partitions(
-    grid_text: &str,
+    grid: &Grid,
     dict: &Dictionary,
     config: &SearchConfig,
-    disallow_shared_substring: usize,
     max_partitions: usize,
-    prepared: Option<PreparedSearch>,
 ) -> Vec<PartitionSpec> {
-    let start = std::time::Instant::now();
-
-    let single = vec![PartitionSpec {
-        grid_text: grid_text.to_string(),
-        seed_desc: "all".to_string(),
-        seed_cells: Vec::new(),
-    }];
-
-    let grid = match Grid::parse(grid_text) {
-        Ok(g) => g,
-        Err(_) => return single,
-    };
-
-    let prepared = match prepared {
-        Some(p) => p,
-        None => match prepare_search(&grid, dict, disallow_shared_substring) {
-            PrepareOutcome::Ready(p) => p,
-            _ => return single,
-        },
-    };
-
-    let lists = WordLists::new(&grid, dict);
-    let graph = prepared.graph;
-    let mut state = prepared.state;
-    // Splitting starts here: nothing before this point is ever undone.
-    state.trail = Trail::default();
-
-    let symmetric = |state: &mut SolverState| match config.symmetry_break_cells {
-        Some((a, b)) => enforce_cell_symmetry(state, &graph, &lists, a, b),
-        None => true,
-    };
-    if !symmetric(&mut state) {
-        return single;
+    match prepare_search(grid, dict, config) {
+        PrepareOutcome::Ready(prepared) => prepared.partition(max_partitions),
+        _ => vec![PartitionSpec::whole(grid)],
     }
-    let apply = |state: &mut SolverState, r: &Restriction| {
-        restrict_cell(state, &lists, r)
-            && propagate_from_slots(state, &graph, &lists, &r.affected.map(|cell| cell.slot_id))
-            && symmetric(state)
-    };
+}
 
-    let mut heap: BinaryHeap<QueueEntry> = BinaryHeap::new();
-    let mut finished: Vec<PartitionSpec> = Vec::new();
-    let mut splits = 0u64;
-
-    heap.push(QueueEntry {
-        weight: partition_weight(&state, &grid),
-        parent: Rc::new(PackedDomains::pack(&state.domains, &grid)),
-        restriction: None,
-        grid_text: grid_text.to_string(),
-        seed_desc: String::new(),
-        seed_cells: Vec::new(),
-    });
-
-    while let Some(entry) = heap.pop() {
-        // Splitting replaces this entry with up to `budget` children.
-        let budget = max_partitions.saturating_sub(heap.len() + finished.len());
-        if budget < 2 {
-            emit_finished(&mut finished, entry);
-            continue;
-        }
-
-        // `state` is shared by all entries; load this one's domains into it.
-        entry.parent.unpack(&mut state.domains, &grid);
-        if let Some(restriction) = &entry.restriction {
-            let viable = apply(&mut state, restriction);
-            debug_assert!(viable, "only viable children are queued");
-        }
-        let Some(branch) = select_branch(&state, &graph, &lists, &grid, config.crossing_scan_limit)
-        else {
-            emit_finished(&mut finished, entry);
-            continue;
+impl PreparedSearch<'_> {
+    /// [`generate_partitions`] for a search that is already prepared.
+    pub fn partition(self, max_partitions: usize) -> Vec<PartitionSpec> {
+        let start = std::time::Instant::now();
+        let PreparedSearch { problem, mut state } = self;
+        let grid = problem.grid;
+        let restrict = |state: &mut SolverState, r: &Restriction| {
+            problem.restrict(state, &r.affected, r.letters)
         };
 
-        splits += 1;
-        let domains = Rc::new(PackedDomains::pack(&state.domains, &grid));
-        for letters in group_letters(branch.viable_mask, budget) {
-            state.push_level();
-            let restriction = Restriction {
-                affected: branch.affected,
-                letters,
-            };
-            if apply(&mut state, &restriction) {
-                let (grid_text, seed_desc, seed_cells) = seed_cell(&grid, &entry, &branch, letters);
-                heap.push(QueueEntry {
-                    weight: partition_weight(&state, &grid),
-                    parent: Rc::clone(&domains),
-                    restriction: Some(restriction),
-                    grid_text,
-                    seed_desc,
-                    seed_cells,
-                });
-            }
-            state.pop_level();
-        }
-    }
+        let mut heap: BinaryHeap<QueueEntry> = BinaryHeap::new();
+        let mut finished: Vec<PartitionSpec> = Vec::new();
+        let mut splits = 0u64;
 
-    if finished.is_empty() {
-        finished.push(PartitionSpec {
-            grid_text: grid_text.to_string(),
-            seed_desc: "all".to_string(),
-            seed_cells: Vec::new(),
+        heap.push(QueueEntry {
+            weight: partition_weight(&state, grid),
+            parent: Rc::new(PackedDomains::pack(&state.domains, grid)),
+            restriction: None,
+            spec: PartitionSpec::root(grid),
         });
+
+        while let Some(entry) = heap.pop() {
+            // Splitting replaces this entry with up to `budget` children.
+            let budget = max_partitions.saturating_sub(heap.len() + finished.len());
+            if budget < 2 {
+                finished.push(entry.spec);
+                continue;
+            }
+
+            // `state` is shared by all entries; load this one's domains into it.
+            entry.parent.unpack(&mut state.domains, grid);
+            if let Some(restriction) = &entry.restriction {
+                let viable = restrict(&mut state, restriction);
+                debug_assert!(viable, "only viable children are queued");
+            }
+            let Some(branch) = select_branch(&problem, &state) else {
+                finished.push(entry.spec);
+                continue;
+            };
+
+            splits += 1;
+            let domains = Rc::new(PackedDomains::pack(&state.domains, grid));
+            for letters in group_letters(branch.viable_mask, budget) {
+                state.push_level();
+                let restriction = Restriction {
+                    affected: branch.affected,
+                    letters,
+                };
+                if restrict(&mut state, &restriction) {
+                    heap.push(QueueEntry {
+                        weight: partition_weight(&state, grid),
+                        parent: Rc::clone(&domains),
+                        restriction: Some(restriction),
+                        spec: entry.spec.seed(grid.coords(branch.cell), letters),
+                    });
+                }
+                state.pop_level();
+            }
+        }
+
+        // An unsplit grid has no seeds to describe.
+        if splits == 0 || finished.is_empty() {
+            finished = vec![PartitionSpec::whole(grid)];
+        }
+
+        let elapsed = start.elapsed();
+        eprintln!(
+            "[partition] {} partitions in {:.1}s ({} splits)",
+            finished.len(),
+            elapsed.as_secs_f64(),
+            splits,
+        );
+
+        finished
     }
-
-    let elapsed = start.elapsed();
-    eprintln!(
-        "[partition] {} partitions in {:.1}s ({} splits)",
-        finished.len(),
-        elapsed.as_secs_f64(),
-        splits,
-    );
-
-    finished
 }
 
 /// Deal the letters in `mask` into at most `max_groups` groups: normally one letter
@@ -236,61 +218,6 @@ fn group_letters(mask: u32, max_groups: usize) -> Vec<u32> {
     groups
 }
 
-/// Keep only words allowed by `restriction`. Returns false if a slot has none left.
-fn restrict_cell(state: &mut SolverState, lists: &WordLists, restriction: &Restriction) -> bool {
-    restriction
-        .affected
-        .iter()
-        .all(|&SlotPos { slot_id, pos }| {
-            let Some(list) = lists.get(slot_id) else {
-                return false;
-            };
-            state.save_domain(slot_id);
-            state.domains[slot_id].restrict_letters(list, pos, restriction.letters);
-            !state.domains[slot_id].is_empty()
-        })
-}
-
-/// The grid text, description and seeds of `parent` with the branching cell limited
-/// to `letters`.
-fn seed_cell(
-    grid: &Grid,
-    parent: &QueueEntry,
-    branch: &BranchPoint,
-    letters: u32,
-) -> (String, String, Vec<SeedCell>) {
-    let (row, col) = grid.coords(branch.cell);
-    let mut token: String = ('A'..='Z')
-        .enumerate()
-        .filter(|(i, _)| letters & (1 << i) != 0)
-        .map(|(_, letter)| letter)
-        .collect();
-    let mut seed_cells = parent.seed_cells.clone();
-    if letters.count_ones() == 1 {
-        let letter = token.chars().next().unwrap();
-        seed_cells.push(SeedCell { row, col, letter });
-    } else {
-        // Not a fixed assignment, so not a seed cell.
-        token = format!("[{token}]");
-    }
-    let grid_text = set_cell_in_grid_text(&parent.grid_text, row, col, &token);
-    let sep = if parent.seed_desc.is_empty() { "" } else { " " };
-    let desc = format!("{}{sep}({row},{col})={token}", parent.seed_desc);
-    (grid_text, desc, seed_cells)
-}
-
-fn emit_finished(finished: &mut Vec<PartitionSpec>, entry: QueueEntry) {
-    finished.push(PartitionSpec {
-        grid_text: entry.grid_text,
-        seed_desc: if entry.seed_desc.is_empty() {
-            "all".to_string()
-        } else {
-            entry.seed_desc
-        },
-        seed_cells: entry.seed_cells,
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,15 +228,14 @@ mod tests {
     #[test]
     fn test_generate_partitions_groups_when_budget_exceeded() {
         let dict = test_dict();
-        let grid_str = "3 3\n...\n...\n...\n";
+        let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
 
-        let uncapped =
-            generate_partitions(grid_str, &dict, &SearchConfig::default(), 0, 1000, None);
+        let uncapped = generate_partitions(&grid, &dict, &SearchConfig::default(), 1000);
         if uncapped.len() <= 2 {
             return;
         }
 
-        let specs = generate_partitions(grid_str, &dict, &SearchConfig::default(), 0, 2, None);
+        let specs = generate_partitions(&grid, &dict, &SearchConfig::default(), 2);
         assert!(
             specs.len() >= 2,
             "max_partitions=2 should produce at least 2 partitions (uncapped={}), got {}",
@@ -355,13 +281,13 @@ mod tests {
         assert!(config.symmetry_break_cells.is_some());
         let solve = |text: &str| {
             let grid = Grid::parse(text).unwrap();
-            let result = solve_grid(&grid, &dict, &config, 0, None);
-            let fills: Vec<_> = result.solutions.into_iter().map(|s| s.grid_text).collect();
+            let (solutions, result) = solve_grid(&grid, &dict, &config);
+            let fills: Vec<_> = solutions.into_iter().map(|s| s.grid_text).collect();
             (fills, result.stats.nodes)
         };
         let (mut expected, _) = solve(grid_text);
         for max_partitions in [2, 5, 1000] {
-            let specs = generate_partitions(grid_text, &dict, &config, 0, max_partitions, None);
+            let specs = generate_partitions(&grid, &dict, &config, max_partitions);
             assert!(specs.len() > 1 && specs.len() <= max_partitions);
             let mut found = Vec::new();
             for spec in &specs {

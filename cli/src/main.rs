@@ -1,13 +1,13 @@
 mod html_browser;
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use crossterm::{cursor, execute, terminal};
 
 use orca_core::dict::Dictionary;
@@ -28,6 +28,49 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args)]
+struct FillArgs {
+    /// Path to the grid file (.grid or .txt format).
+    grid: Option<PathBuf>,
+
+    /// Path to the dictionary/wordlist file (.dict format: WORD;SCORE per line).
+    dict: Option<PathBuf>,
+
+    /// Maximum number of solutions to find (0 = unlimited).
+    #[arg(short = 'n', long, default_value = "0")]
+    max_solutions: u64,
+
+    /// Report progress every N nodes (0 = disabled).
+    #[arg(long, default_value = "10000")]
+    progress_interval: u64,
+
+    /// Disallow shared substrings of this length or longer between entries.
+    /// E.g., 6 means no two entries can share a 6+ letter substring.
+    /// 0 disables the constraint but still prevents exact duplicate words.
+    #[arg(long, default_value = "6")]
+    disallow_shared_substring: usize,
+
+    /// Symmetry breaking: "r1,c1,r2,c2" enforces letter(r1,c1) <= letter(r2,c2)
+    /// during propagation. Picks two cells that are symmetric mirrors;
+    /// halves the search space by pruning transpose-equivalent fills.
+    #[arg(long)]
+    symmetry_break: Option<String>,
+
+    /// Number of threads for parallel search (1 = sequential, >1 = parallel).
+    #[arg(short = 'j', long, default_value = "1")]
+    threads: usize,
+
+    /// Mid-search split timeout in seconds for parallel search. When a partition
+    /// runs longer than this, remaining work is split into sub-partitions and
+    /// redistributed to other threads. 0 = disabled. Default: 3s when parallel.
+    #[arg(long)]
+    split_timeout: Option<u64>,
+
+    /// Skip generating the HTML solution browser.
+    #[arg(long)]
+    no_browser: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Fill a crossword grid with words from a dictionary.
@@ -41,47 +84,7 @@ Examples:
   orca fill grid.grid words.dict -j 4             Use 4 threads
   orca fill grid.grid words.dict -n 0 --disallow-shared-substring 0
                                                   Exhaustive, no substring constraint")]
-    Fill {
-        /// Path to the grid file (.grid or .txt format).
-        grid: Option<PathBuf>,
-
-        /// Path to the dictionary/wordlist file (.dict format: WORD;SCORE per line).
-        dict: Option<PathBuf>,
-
-        /// Maximum number of solutions to find (0 = unlimited).
-        #[arg(short = 'n', long, default_value = "0")]
-        max_solutions: u64,
-
-        /// Report progress every N nodes (0 = disabled).
-        #[arg(long, default_value = "10000")]
-        progress_interval: u64,
-
-        /// Disallow shared substrings of this length or longer between entries.
-        /// E.g., 6 means no two entries can share a 6+ letter substring.
-        /// 0 disables the constraint but still prevents exact duplicate words.
-        #[arg(long, default_value = "6")]
-        disallow_shared_substring: usize,
-
-        /// Symmetry breaking: "r1,c1,r2,c2" enforces letter(r1,c1) <= letter(r2,c2)
-        /// during propagation. Picks two cells that are symmetric mirrors;
-        /// halves the search space by pruning transpose-equivalent fills.
-        #[arg(long)]
-        symmetry_break: Option<String>,
-
-        /// Number of threads for parallel search (1 = sequential, >1 = parallel).
-        #[arg(short = 'j', long, default_value = "1")]
-        threads: usize,
-
-        /// Mid-search split timeout in seconds for parallel search. When a partition
-        /// runs longer than this, remaining work is split into sub-partitions and
-        /// redistributed to other threads. 0 = disabled. Default: 3s when parallel.
-        #[arg(long)]
-        split_timeout: Option<u64>,
-
-        /// Skip generating the HTML solution browser.
-        #[arg(long)]
-        no_browser: bool,
-    },
+    Fill(FillArgs),
 
     /// Print information about a grid and dictionary.
     #[command(after_help = "\
@@ -109,49 +112,20 @@ fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Fill {
-            grid: None,
-            dict: _,
-            threads,
-            max_solutions,
-            ..
-        } => {
-            if threads != 1 || max_solutions != 0 {
-                eprintln!("note: command-line flags are ignored in interactive mode");
+        Commands::Fill(args) => match (&args.grid, &args.dict) {
+            (Some(grid), Some(dict)) => cmd_fill(grid, dict, &args),
+            (Some(_), None) => {
+                eprintln!("Error: dictionary path is required when grid path is provided.");
+                eprintln!("Run `orca fill` without arguments for interactive mode.");
+                process::exit(1);
             }
-            interactive_fill()
-        }
-        Commands::Fill {
-            grid: Some(grid_path),
-            dict,
-            max_solutions,
-            progress_interval,
-            disallow_shared_substring,
-            symmetry_break,
-            threads,
-            split_timeout,
-            no_browser,
-        } => {
-            let dict_path = match dict {
-                Some(d) => d,
-                None => {
-                    eprintln!("Error: dictionary path is required when grid path is provided.");
-                    eprintln!("Run `orca fill` without arguments for interactive mode.");
-                    process::exit(1);
+            (None, _) => {
+                if args.threads != 1 || args.max_solutions != 0 {
+                    eprintln!("note: command-line flags are ignored in interactive mode");
                 }
-            };
-            cmd_fill(
-                grid_path,
-                dict_path,
-                max_solutions,
-                progress_interval,
-                disallow_shared_substring,
-                symmetry_break,
-                threads,
-                split_timeout,
-                no_browser,
-            )
-        }
+                interactive_fill()
+            }
+        },
         Commands::Info { grid, dict } => cmd_info(grid, dict),
         Commands::ValidateDict { dict } => cmd_validate_dict(dict),
     };
@@ -178,9 +152,7 @@ fn interactive_fill() -> Result<()> {
         .interact_text()?;
     let grid_path = expand_path(grid_path.trim());
 
-    let grid_text = std::fs::read_to_string(&grid_path)
-        .with_context(|| format!("Failed to read grid file: {}", grid_path.display()))?;
-    let grid = Grid::parse(&grid_text).context("Failed to parse grid")?;
+    let grid = Grid::load(&grid_path).context("Failed to load grid")?;
     eprintln!(
         "  Loaded: {}x{}, {} slots, {} crossings\n",
         grid.rows,
@@ -225,9 +197,7 @@ fn interactive_fill() -> Result<()> {
             .default(true)
             .interact()?;
         if use_sym {
-            auto_detect_symmetry_break(&grid)
-                .map(|s| parse_symmetry_break(&s, &grid))
-                .transpose()?
+            find_mirrored_cells(&grid)
         } else {
             None
         }
@@ -237,26 +207,15 @@ fn interactive_fill() -> Result<()> {
 
     eprintln!();
 
-    let split_timeout_secs = if threads > 1 { 3 } else { 0 };
-
     let config = SearchConfig {
         max_solutions,
         progress_interval: 0,
         symmetry_break_cells,
-        split_timeout_secs,
+        disallow_shared_substring,
+        split_timeout_secs: split_timeout(threads, None),
         ..SearchConfig::default()
     };
-
-    print_fill_header(&grid, &dict, &config, disallow_shared_substring, threads);
-    run_fill(
-        &grid_text,
-        &grid,
-        &dict,
-        &config,
-        threads,
-        disallow_shared_substring,
-        false,
-    )
+    run_fill(&grid, &dict, config, threads, true)
 }
 
 /// Expand `~` at the start of a path to the user's home directory.
@@ -269,104 +228,70 @@ fn expand_path(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Find the first pair of diagonally-mirrored cells suitable for symmetry breaking.
-fn auto_detect_symmetry_break(grid: &Grid) -> Option<String> {
-    for r in 0..grid.rows {
-        for c in (r + 1)..grid.cols {
-            if grid.cells[r][c].is_constrained()
-                && grid.cells[c][r].is_constrained()
-                && resolve_cell(grid, r, c).is_some()
-                && resolve_cell(grid, c, r).is_some()
-            {
-                return Some(format!("{},{},{},{}", r, c, c, r));
-            }
+/// Find the first pair of diagonally mirrored cells suitable for symmetry breaking.
+fn find_mirrored_cells(grid: &Grid) -> Option<(SlotPos, SlotPos)> {
+    let mut above_diagonal = (0..grid.rows).flat_map(|r| (r + 1..grid.cols).map(move |c| (r, c)));
+    above_diagonal.find_map(|(r, c)| {
+        let is_constrained = |r: usize, c: usize| grid.cells[r][c].is_constrained();
+        if !is_constrained(r, c) || !is_constrained(c, r) {
+            return None;
         }
-    }
-    None
+        resolve_cell(grid, r, c).zip(resolve_cell(grid, c, r))
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Fill command
 // ---------------------------------------------------------------------------
 
-/// Parse "r1,c1,r2,c2" into four coordinates.
-fn parse_cell_pair(s: &str) -> Result<(usize, usize, usize, usize)> {
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() != 4 {
-        bail!(
-            "Expected format 'r1,c1,r2,c2' for symmetry-break, got {:?}",
-            s
-        );
-    }
-    Ok((
-        parts[0].trim().parse().context("Invalid row")?,
-        parts[1].trim().parse().context("Invalid col")?,
-        parts[2].trim().parse().context("Invalid row")?,
-        parts[3].trim().parse().context("Invalid col")?,
-    ))
-}
-
+/// Parse "r1,c1,r2,c2" into two cells of the grid.
 fn parse_symmetry_break(s: &str, grid: &Grid) -> Result<(SlotPos, SlotPos)> {
-    let (r1, c1, r2, c2) = parse_cell_pair(s)?;
-    let cell_a = resolve_cell(grid, r1, c1)
-        .with_context(|| format!("Cell ({},{}) not in any constrained slot", r1, c1))?;
-    let cell_b = resolve_cell(grid, r2, c2)
-        .with_context(|| format!("Cell ({},{}) not in any constrained slot", r2, c2))?;
-    Ok((cell_a, cell_b))
+    let coords: Vec<usize> = s
+        .split(',')
+        .map(|part| part.trim().parse())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("Invalid number in symmetry-break {s:?}"))?;
+    let [r1, c1, r2, c2] = coords[..] else {
+        bail!("Expected format 'r1,c1,r2,c2' for symmetry-break, got {s:?}");
+    };
+    let resolve = |r, c| {
+        resolve_cell(grid, r, c)
+            .with_context(|| format!("Cell ({r},{c}) not in any constrained slot"))
+    };
+    Ok((resolve(r1, c1)?, resolve(r2, c2)?))
 }
 
-/// CLI entry point: load files from paths, then delegate to `run_fill`.
-fn cmd_fill(
-    grid_path: PathBuf,
-    dict_path: PathBuf,
-    max_solutions: u64,
-    progress_interval: u64,
-    disallow_shared_substring: usize,
-    symmetry_break: Option<String>,
-    threads: usize,
-    split_timeout: Option<u64>,
-    no_browser: bool,
-) -> Result<()> {
-    let grid_text = std::fs::read_to_string(&grid_path)
-        .with_context(|| format!("Failed to read grid file: {}", grid_path.display()))?;
-    let grid = Grid::parse(&grid_text).context("Failed to parse grid")?;
-    let dict = Dictionary::load(&dict_path).context("Failed to load dictionary")?;
+/// Seconds before a long partition is split. One thread has nobody to share with.
+fn split_timeout(threads: usize, requested: Option<u64>) -> u64 {
+    if threads > 1 {
+        requested.unwrap_or(3)
+    } else {
+        0
+    }
+}
 
-    let symmetry_break_cells = symmetry_break
+/// `orca fill` with a grid and dictionary.
+fn cmd_fill(grid_path: &Path, dict_path: &Path, args: &FillArgs) -> Result<()> {
+    let grid = Grid::load(grid_path).context("Failed to load grid")?;
+    let dict = Dictionary::load(dict_path).context("Failed to load dictionary")?;
+    let symmetry_break_cells = args
+        .symmetry_break
         .as_deref()
         .map(|s| parse_symmetry_break(s, &grid))
         .transpose()?;
-
-    let split_timeout_secs = split_timeout.unwrap_or(if threads > 1 { 3 } else { 0 });
-
     let config = SearchConfig {
-        max_solutions,
-        progress_interval,
+        max_solutions: args.max_solutions,
+        progress_interval: args.progress_interval,
         symmetry_break_cells,
-        split_timeout_secs,
+        disallow_shared_substring: args.disallow_shared_substring,
+        split_timeout_secs: split_timeout(args.threads, args.split_timeout),
         ..SearchConfig::default()
     };
-
-    print_fill_header(&grid, &dict, &config, disallow_shared_substring, threads);
-    run_fill(
-        &grid_text,
-        &grid,
-        &dict,
-        &config,
-        threads,
-        disallow_shared_substring,
-        no_browser,
-    )
+    run_fill(&grid, &dict, config, args.threads, !args.no_browser)
 }
 
 /// Print grid/dict summary and warnings before starting a fill.
-fn print_fill_header(
-    grid: &Grid,
-    dict: &Dictionary,
-    config: &SearchConfig,
-    disallow_shared_substring: usize,
-    threads: usize,
-) {
+fn print_fill_header(grid: &Grid, dict: &Dictionary, config: &SearchConfig, threads: usize) {
     eprintln!(
         "Grid: {}x{}, {} slots, {} crossings",
         grid.rows,
@@ -375,10 +300,10 @@ fn print_fill_header(
         grid.crossings.len()
     );
     eprintln!("Dictionary: {} words", dict.total_words());
-    if disallow_shared_substring > 0 {
+    if config.disallow_shared_substring > 0 {
         eprintln!(
             "Shared substring constraint: no two entries share a {}+ letter substring",
-            disallow_shared_substring
+            config.disallow_shared_substring
         );
     }
     if let Some((ca, cb)) = config.symmetry_break_cells {
@@ -400,45 +325,39 @@ fn print_fill_header(
     }
 }
 
-/// Core fill logic shared by `cmd_fill` and `interactive_fill`.
-#[allow(clippy::too_many_arguments)]
+/// Search, print the solutions, and optionally write them to an HTML browser.
 fn run_fill(
-    grid_text: &str,
     grid: &Grid,
     dict: &Dictionary,
-    config: &SearchConfig,
+    mut config: SearchConfig,
     threads: usize,
-    disallow_shared_substring: usize,
-    no_browser: bool,
+    browser: bool,
 ) -> Result<()> {
-    let is_tty = std::io::stderr().is_terminal();
-
-    // Disable legacy per-node progress lines only when the live display
-    // (multi-threaded, on a terminal) will replace them.
-    let config = if threads > 1 && is_tty && config.progress_interval > 0 {
-        SearchConfig {
-            progress_interval: 0,
-            ..config.clone()
-        }
-    } else {
-        config.clone()
-    };
-
-    let live_display = threads > 1 && is_tty;
+    print_fill_header(grid, dict, &config, threads);
+    let live_display = threads > 1 && std::io::stderr().is_terminal();
+    if live_display {
+        // It replaces the per-node progress lines.
+        config.progress_interval = 0;
+    }
     // Printing solutions between redraws of the live display would garble both,
     // so if they share the terminal, hold the solutions until it is gone.
     let hold = live_display && std::io::stdout().is_terminal();
-    let keep = hold || !no_browser;
-    // (number found, grids kept for the browser or for printing later)
-    let found = Mutex::new((0u64, Vec::new()));
+    let keep = hold || browser;
+    #[derive(Default)]
+    struct Found {
+        count: u64,
+        /// Kept for the browser, or for printing later.
+        grids: Vec<String>,
+    }
+    let found = Mutex::new(Found::default());
     let on_solution = |solution: Solution| {
         let mut found = found.lock().unwrap();
-        found.0 += 1;
+        found.count += 1;
         if !hold {
-            print_solution(found.0, &solution.grid_text);
+            print_solution(found.count, &solution.grid_text);
         }
         if keep {
-            found.1.push(solution.grid_text);
+            found.grids.push(solution.grid_text);
         }
     };
 
@@ -448,30 +367,15 @@ fn run_fill(
             if live_display {
                 scope.spawn(|| show_progress(&progress));
             }
-            solve_parallel_streaming(
-                grid_text,
-                dict,
-                &config,
-                threads,
-                disallow_shared_substring,
-                Some(&progress),
-                &on_solution,
-            )
+            solve_parallel_streaming(grid, dict, &config, threads, Some(&progress), &on_solution)
         });
         (r.stats, r.exhausted)
     } else {
-        let r = solve_grid_streaming(
-            grid,
-            dict,
-            &config,
-            disallow_shared_substring,
-            None,
-            &mut |s| on_solution(s),
-        );
+        let r = solve_grid_streaming(grid, dict, &config, &mut |s| on_solution(s));
         (r.stats, r.exhausted)
     };
 
-    let (_, solutions) = found.into_inner().unwrap();
+    let solutions = found.into_inner().unwrap().grids;
     if hold {
         for (i, grid_text) in (1..).zip(&solutions) {
             print_solution(i, grid_text);
@@ -491,7 +395,7 @@ fn run_fill(
     eprintln!("Final stats: {}", stats);
 
     // Generate HTML browser if we have solutions
-    if !solutions.is_empty() && !no_browser {
+    if !solutions.is_empty() && browser {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
