@@ -4,9 +4,11 @@
 //! [`solve_parallel`], and their `_streaming` versions for searches with many
 //! solutions.
 
+mod branch;
 mod constraint;
 mod parallel;
 mod partition;
+mod problem;
 mod propagate;
 mod search;
 mod state;

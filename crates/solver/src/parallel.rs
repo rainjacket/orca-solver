@@ -158,7 +158,7 @@ pub fn solve_parallel_streaming(
 
     // For local parallel, cap at ~16x threads: enough for good load balancing
     // without excessive partition generation overhead.
-    let specs = generate_partitions(grid, dict, config, num_threads * 16, None);
+    let specs = generate_partitions(grid, dict, config, num_threads * 16);
     if let Some(p) = progress {
         p.total_partitions
             .store(specs.len() as u64, Ordering::Relaxed);

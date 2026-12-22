@@ -3,20 +3,17 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::constraint::ConstraintGraph;
 use orca_core::bitset::letters;
 use orca_core::dict::Dictionary;
-use orca_core::grid::{set_letter_in_grid_text, Grid, SlotPos};
+use orca_core::grid::{Grid, SlotPos};
 
+use crate::branch::select_branch;
 use crate::partition::PartitionSpec;
-use crate::propagate::{
-    compute_letter_counts_at, compute_possible_letters_at, enforce_cell_symmetry,
-    initial_propagate, propagate,
-};
-use crate::state::{init_domains, SolverState};
+use crate::problem::Problem;
+use crate::state::SolverState;
 use crate::stats::SolverStats;
-use crate::word_lists::WordLists;
 
 /// Search configuration for the solver.
 #[derive(Clone, Debug)]
@@ -86,12 +83,8 @@ pub fn resolve_cell(grid: &Grid, row: usize, col: usize) -> Option<SlotPos> {
 /// Check-only slots are included when forced: a tendril narrowed to a single
 /// candidate is validated (and rendered) like any assigned word, while an
 /// ambiguous one is skipped. See `Slot::check_only`.
-fn validate_fill<'a>(
-    state: &SolverState,
-    lists: &'a WordLists,
-    grid: &Grid,
-    config: &SearchConfig,
-) -> Option<Vec<Option<&'a str>>> {
+fn validate_fill<'a>(problem: &'a Problem, state: &SolverState) -> Option<Vec<Option<&'a str>>> {
+    let Problem { grid, lists, .. } = problem;
     let mut assignments: Vec<Option<&str>> = vec![None; grid.slots.len()];
     let mut used_words = HashSet::new();
     let mut all_substrings: HashSet<&str> = HashSet::new();
@@ -106,8 +99,7 @@ fn validate_fill<'a>(
         }
 
         let word_id = domain.candidates().first_one().unwrap();
-        let list = lists.get(slot_idx)?;
-        let word_text = &list.words[word_id];
+        let word_text = &lists.get(slot_idx).words[word_id];
         assignments[slot_idx] = Some(word_text.as_str());
 
         // Compare the words themselves: equal ids in two lists can be different words.
@@ -118,7 +110,7 @@ fn validate_fill<'a>(
         // A shared substring longer than k contains a shared k-letter one, so only
         // length k needs checking. Dedupe within the word first: the rule is between
         // entries, and TWENTYTWENTY must not collide with itself.
-        let k = config.disallow_shared_substring;
+        let k = problem.config.disallow_shared_substring;
         if k > 0 && word_text.len() >= k {
             let starts = 0..=word_text.len() - k;
             let own: HashSet<&str> = starts.map(|start| &word_text[start..start + k]).collect();
@@ -173,19 +165,16 @@ fn all_slots_assigned(state: &SolverState, grid: &Grid) -> bool {
         .all(|(i, _)| state.domains[i].count() <= 1)
 }
 
-/// Search state after initial propagation, ready for partitioning or solving.
-///
-/// Created by `prepare_search`. Workers reconstruct this deterministically
-/// from their seeded grid+dict, so it doesn't need to be serialized.
-pub struct PreparedSearch {
+/// A search that is set up but not started. See [`prepare_search`].
+pub struct PreparedSearch<'a> {
+    pub(crate) problem: Problem<'a>,
     pub(crate) state: SolverState,
-    pub(crate) graph: ConstraintGraph,
 }
 
 /// Outcome of `prepare_search`.
-pub enum PrepareOutcome {
+pub enum PrepareOutcome<'a> {
     /// Normal case: search tree has a real choice point to split on.
-    Ready(PreparedSearch),
+    Ready(PreparedSearch<'a>),
     /// The grid was solved trivially (all slots had exactly 1 candidate after propagation).
     TrivialSolution(Solution),
     /// No solutions exist (contradiction during initial propagation).
@@ -204,52 +193,21 @@ pub struct PartitionResult {
     pub sub_partitions: Vec<PartitionSpec>,
 }
 
-impl PartitionResult {
-    /// The result for a grid that has no fills.
-    fn no_solutions() -> Self {
-        PartitionResult {
-            exhausted: true,
-            ..Default::default()
-        }
-    }
-}
-
-/// Build constraint graph, initialize domains, and run initial propagation.
-/// Returns `None` on contradiction (no solutions exist).
-fn setup<'d>(
-    grid: &Grid,
-    dict: &'d Dictionary,
-) -> Option<(SolverState, ConstraintGraph, WordLists<'d>)> {
-    let graph = ConstraintGraph::from_grid(grid);
-    let lists = WordLists::new(grid, dict);
-    let mut state = SolverState::new(init_domains(grid, dict));
-
-    if initial_propagate(&mut state, &graph, &lists, grid) {
-        Some((state, graph, lists))
-    } else {
-        None
-    }
-}
-
-/// From raw inputs, prepare the search state up to the first real choice point.
-///
-/// The result is deterministic given the same inputs, so distributed workers
-/// can reconstruct it independently.
-pub fn prepare_search(grid: &Grid, dict: &Dictionary, config: &SearchConfig) -> PrepareOutcome {
-    let (state, graph, lists) = match setup(grid, dict) {
-        Some(sg) => sg,
-        None => return PrepareOutcome::NoSolutions,
+/// Prepare a search up to its first real choice point.
+pub fn prepare_search<'a>(
+    grid: &'a Grid,
+    dict: &'a Dictionary,
+    config: &'a SearchConfig,
+) -> PrepareOutcome<'a> {
+    let Some((problem, state)) = Problem::new(grid, dict, config) else {
+        return PrepareOutcome::NoSolutions;
     };
-
-    if all_slots_assigned(&state, grid) {
-        match validate_fill(&state, &lists, grid, config) {
-            Some(assignments) => {
-                PrepareOutcome::TrivialSolution(format_solution(grid, &assignments))
-            }
-            None => PrepareOutcome::NoSolutions,
-        }
-    } else {
-        PrepareOutcome::Ready(PreparedSearch { state, graph })
+    if !all_slots_assigned(&state, grid) {
+        return PrepareOutcome::Ready(PreparedSearch { problem, state });
+    }
+    match validate_fill(&problem, &state) {
+        Some(words) => PrepareOutcome::TrivialSolution(format_solution(grid, &words)),
+        None => PrepareOutcome::NoSolutions,
     }
 }
 
@@ -275,473 +233,160 @@ pub fn solve_grid_streaming(
     config: &SearchConfig,
     on_solution: &mut dyn FnMut(Solution),
 ) -> PartitionResult {
-    let (mut state, graph, mut lists) = match setup(grid, dict) {
-        Some(sg) => sg,
-        None => return PartitionResult::no_solutions(),
+    let Some((mut problem, mut state)) = Problem::new(grid, dict, config) else {
+        return PartitionResult {
+            exhausted: true,
+            ..Default::default()
+        };
     };
-
-    // Apply symmetry constraint after initial propagation
-    if let Some((ca, cb)) = config.symmetry_break_cells {
-        if !enforce_cell_symmetry(&mut state, &graph, &lists, ca, cb) {
-            return PartitionResult::no_solutions();
-        }
-    }
-
     state.stats.start();
     // Nothing above this point is ever undone, so slots may drop words for good.
-    lists.compact(&mut state);
-    let (result, sub_partitions) = search(
-        &mut state,
-        &graph,
-        &lists,
-        grid,
-        config,
-        &mut |grid, assignments| {
-            on_solution(format_solution(grid, assignments));
-        },
-    );
+    problem.lists.compact(&mut state);
 
+    let mut search = Search {
+        problem: &problem,
+        state,
+        stack: Vec::new(),
+        started: Instant::now(),
+        sub_partitions: Vec::new(),
+        on_solution,
+    };
+    let exhausted = search.run();
     PartitionResult {
-        stats: state.stats,
-        exhausted: result,
-        sub_partitions,
+        stats: search.state.stats,
+        exhausted,
+        sub_partitions: search.sub_partitions,
     }
 }
 
-/// Shared crossing evaluation used by both partition splitting and per-node
-/// branching. Scans up to `scan_limit` valid crossings (0 = all) and picks the one
-/// minimizing Σ_l count_a[l] * count_b[l], tie-broken by viable_count. Crossings are
-/// pre-sorted by cell scan-tier then static length-sum (descending) in
-/// `ConstraintGraph::from_grid()`, so a bounded scan evaluates lower tiers, and
-/// longer slots within a tier, first.
-fn find_best_crossing(
-    state: &SolverState,
-    graph: &ConstraintGraph,
-    lists: &WordLists,
-    grid: &Grid,
-    scan_limit: usize,
-) -> Option<BranchPoint> {
-    let mut best_score = (u64::MAX, u64::MAX);
-    let mut best_choice: Option<BranchPoint> = None;
-    let mut evaluated = 0usize;
-
-    for crossing in &graph.crossings {
-        let (a, b) = (crossing.a, crossing.b);
-        let (domain_a, domain_b) = (&state.domains[a.slot_id], &state.domains[b.slot_id]);
-        let (count_a, count_b) = (domain_a.count(), domain_b.count());
-
-        if count_a <= 1 || count_b <= 1 {
-            continue;
-        }
-        if !grid.slots[a.slot_id].is_fill() || !grid.slots[b.slot_id].is_fill() {
-            continue;
-        }
-
-        // The masks never omit a viable letter, so at most one shared letter means
-        // this cell is already decided and cannot be a branch point.
-        let shared_letters = domain_a.letter_masks[a.pos] & domain_b.letter_masks[b.pos];
-        if shared_letters.count_ones() <= 1 {
-            continue;
-        }
-
-        let (Some(list_a), Some(list_b)) = (lists.get(a.slot_id), lists.get(b.slot_id)) else {
-            continue;
-        };
-        let counts_a = compute_letter_counts_at(domain_a, list_a, a.pos);
-        let counts_b = compute_letter_counts_at(domain_b, list_b, b.pos);
-
-        // Build viable mask and compute sum of per-letter products.
-        // For each viable letter l, count_a[l] * count_b[l] estimates the
-        // sub-tree size when branching on l. The sum estimates total work.
-        let mut viable_mask = 0u32;
-        let mut work_sum = 0u64;
-        for letter in 0..26usize {
-            if counts_a[letter] > 0 && counts_b[letter] > 0 {
-                viable_mask |= 1u32 << letter;
-                work_sum += counts_a[letter] as u64 * counts_b[letter] as u64;
-            }
-        }
-        let viable_count = viable_mask.count_ones() as u64;
-
-        if viable_count <= 1 {
-            continue;
-        }
-
-        evaluated += 1;
-
-        // Minimize sum of per-letter domain products: Σ_l count_a[l] * count_b[l].
-        // This estimates total work across all branches at this crossing.
-        // Ties broken by viable_count (fewer branches = better).
-        let score = (work_sum, viable_count);
-
-        if score < best_score {
-            best_score = score;
-            best_choice = Some(BranchPoint {
-                cell: if count_a <= count_b { a } else { b },
-                viable_mask,
-                affected: [a, b],
-            });
-        }
-
-        if scan_limit > 0 && evaluated >= scan_limit {
-            break;
-        }
-    }
-
-    best_choice
-}
-
-/// A cell selected for branching.
-pub(crate) struct BranchPoint {
-    /// The cell, in the slot to restrict (the one with fewer candidates).
-    pub(crate) cell: SlotPos,
-    /// Bitmask of viable letters (bit i = letter i is viable, A=0).
-    pub(crate) viable_mask: u32,
-    /// The cell in both slots that cross there. For the MRV fallback
-    /// (single-slot), both entries are the same.
-    pub(crate) affected: [SlotPos; 2],
-}
-
-/// Select a crossing cell for branching.
-///
-/// Evaluates up to `scan_limit` crossings (sorted by length-sum)
-/// using the sum-of-products heuristic. Falls back to MRV when no crossings
-/// have multiple viable letters.
-pub(crate) fn select_branch(
-    state: &SolverState,
-    graph: &ConstraintGraph,
-    lists: &WordLists,
-    grid: &Grid,
-    scan_limit: usize,
-) -> Option<BranchPoint> {
-    find_best_crossing(state, graph, lists, grid, scan_limit)
-        .or_else(|| select_branch_fallback(state, lists, grid))
-}
-
-/// Fallback for `select_branch`: pick the smallest-domain undecided slot
-/// and find a position with 2+ viable letters. This only fires when no crossings
-/// have multiple viable letters (typically once per solution, at the leaf).
-fn select_branch_fallback(
-    state: &SolverState,
-    lists: &WordLists,
-    grid: &Grid,
-) -> Option<BranchPoint> {
-    // MRV: pick the constrained, non-check-only slot with smallest domain > 1.
-    let slot_id = grid
-        .slots
-        .iter()
-        .enumerate()
-        .filter(|(i, s)| s.is_fill() && state.domains[*i].count() > 1)
-        .min_by_key(|(i, _)| state.domains[*i].count())
-        .map(|(i, _)| i)?;
-
-    let list = lists.get(slot_id)?;
-    let count = state.domains[slot_id].count();
-    let slot_len = grid.slots[slot_id].len;
-
-    // Find a position where the domain disagrees (2+ viable letters).
-    // Hardcoding position 0 causes an infinite loop when all remaining
-    // words agree at position 0 but differ elsewhere.
-    for pos in 0..slot_len {
-        let viable_mask =
-            compute_possible_letters_at(state.domains[slot_id].candidates(), count, list, pos);
-        if viable_mask.count_ones() >= 2 {
-            let cell = SlotPos { slot_id, pos };
-            return Some(BranchPoint {
-                cell,
-                viable_mask,
-                affected: [cell, cell],
-            });
-        }
-    }
-
-    // This is unreachable: deduplicated words that agree at all positions
-    // would be the same word.
-    unreachable!();
-}
-
-/// At a leaf node (all domains are singletons), validate the fill and
-/// report the solution. Returns true if we should stop (MaxSolutions reached).
-fn check_solution<F>(
-    state: &mut SolverState,
-    lists: &WordLists,
-    grid: &Grid,
-    config: &SearchConfig,
-    on_solution: &mut F,
-) -> bool
-where
-    F: FnMut(&Grid, &[Option<&str>]),
-{
-    let assignments = match validate_fill(state, lists, grid, config) {
-        Some(a) => a,
-        None => {
-            state.stats.rejected += 1;
-            return false;
-        }
-    };
-
-    state.stats.solutions += 1;
-    on_solution(grid, &assignments);
-
-    config.max_solutions > 0 && state.stats.solutions >= config.max_solutions
-}
-
-/// A frame on the explicit search stack, replacing one level of recursion.
+/// A cell the search has branched on.
 struct SearchFrame {
-    /// The cell branched on at this level.
     cell: SlotPos,
-    /// Bitmask of remaining letters to try (bit i = letter i not yet tried).
-    /// Consumed via trailing_zeros + clear-lowest-bit.
-    remaining_letters: u32,
-    /// True if we descended into a child after an Ok propagation and haven't
-    /// yet popped the trail for that letter attempt.
-    child_trail_active: bool,
-    /// The letter chosen at this level (set when descending into a child).
-    /// Used by mid-search splitting to reconstruct the path from root to current node.
-    chosen_letter: u8,
+    /// Letters not yet tried.
+    remaining: u32,
+    /// The letter whose subtree is being explored. Its trail level is still open.
+    chosen: Option<u8>,
 }
 
-/// Core search loop (iterative with explicit stack to avoid stack overflow).
-///
-/// Returns whether it finished, and any work it split off for later.
-fn search<F>(
-    state: &mut SolverState,
-    graph: &ConstraintGraph,
-    lists: &WordLists,
-    grid: &Grid,
-    config: &SearchConfig,
-    on_solution: &mut F,
-) -> (bool, Vec<PartitionSpec>)
-where
-    F: FnMut(&Grid, &[Option<&str>]),
-{
-    let mut stack: Vec<SearchFrame> = Vec::new();
-    // Split timeout: None if disabled, cleared after the first split fires.
-    let mut split_deadline = if config.split_timeout_secs > 0 {
-        Some((
-            std::time::Duration::from_secs(config.split_timeout_secs),
-            std::time::Instant::now(),
-        ))
-    } else {
-        None
-    };
-    let mut split_after_nodes = config.split_after_nodes;
-    let mut sub_partitions: Vec<PartitionSpec> = Vec::new();
-    let mut post_split = false;
+impl SearchFrame {
+    fn next_letter(&mut self) -> Option<u8> {
+        let letter = letters(self.remaining).next()?;
+        self.remaining &= self.remaining - 1;
+        Some(letter as u8)
+    }
+}
 
-    // Outer loop: at each iteration we've arrived at a new node to explore
-    // (either the root, or we just descended after a successful propagation).
-    'descend: loop {
-        if config.cancelled() {
-            return (false, sub_partitions);
-        }
-        state.stats.nodes += 1;
+/// A depth-first search in progress.
+struct Search<'a> {
+    problem: &'a Problem<'a>,
+    state: SolverState,
+    /// The path from the root to the current node.
+    stack: Vec<SearchFrame>,
+    started: Instant,
+    /// Work handed off by splitting.
+    sub_partitions: Vec<PartitionSpec>,
+    on_solution: &'a mut dyn FnMut(Solution),
+}
 
-        // Progress reporting (legacy stderr)
-        if config.progress_interval > 0 && state.stats.nodes % config.progress_interval == 0 {
-            eprintln!("[progress] {}", state.stats);
-        }
-
-        // Mid-search split: after the timeout (or node budget), extract remaining
-        // untried letters from every stack frame as sub-partitions, then finish
-        // the current path.
-        let split_now = (split_after_nodes > 0 && state.stats.nodes >= split_after_nodes)
-            || split_deadline.is_some_and(|(timeout, start)| {
-                state.stats.nodes % 1_000 == 0 && start.elapsed() >= timeout
-            });
-        if split_now {
-            sub_partitions = split_remaining_work(&mut stack, grid);
-            split_deadline = None;
-            split_after_nodes = 0;
-            post_split = true;
-        }
-
-        // Select the next cell to branch on
-        let branch = select_branch(state, graph, lists, grid, config.crossing_scan_limit);
-
-        // A branch point always has 2+ viable letters: select_branch never
-        // returns a single-viable cell (propagation resolves those on its own),
-        // so there is no separate forced-move path.
-        if let Some(ref b) = branch {
-            if lists.get(b.cell.slot_id).is_none() {
-                state.stats.backtracks += 1;
-            } else if post_split {
-                // Post-split: emit sub-partitions instead of descending.
-                let (path_grid, path_desc) = build_path_grid(&stack, grid);
-                let (br_row, br_col) = grid.coords(b.cell);
-                emit_sub_partitions(
-                    &mut sub_partitions,
-                    &path_grid,
-                    &path_desc,
-                    br_row,
-                    br_col,
-                    b.viable_mask,
-                    "deep-split",
-                );
-                if config.progress_interval > 0 {
-                    eprintln!(
-                        "[split] Post-split: {} deep sub-partitions at ({},{})",
-                        b.viable_mask.count_ones(),
-                        br_row,
-                        br_col
-                    );
-                }
-            } else {
-                stack.push(SearchFrame {
-                    cell: b.cell,
-                    remaining_letters: b.viable_mask,
-                    child_trail_active: false,
-                    chosen_letter: 0,
-                });
-            }
-        } else {
-            // Leaf: all constrained non-check-only domains are singletons
-            if check_solution(state, lists, grid, config, on_solution) {
-                // Unwind the entire stack
-                for frame in stack.iter().rev() {
-                    if frame.child_trail_active {
-                        state.pop_level();
-                    }
-                }
-                return (false, sub_partitions);
-            }
-        }
-
-        // Backtrack loop: pop the trail from the previous child (if any),
-        // try the next letter at the current frame, or pop exhausted frames.
+impl Search<'_> {
+    /// Search until no work remains here. Returns false if stopped before that.
+    fn run(&mut self) -> bool {
+        let config = self.problem.config;
         loop {
-            let frame = match stack.last_mut() {
-                Some(f) => f,
-                None => return (true, sub_partitions),
-            };
-
-            // If we just returned from exploring a child subtree, pop its trail
-            if frame.child_trail_active {
-                state.pop_level();
-                frame.child_trail_active = false;
+            if config.cancelled() {
+                return false;
+            }
+            self.state.stats.nodes += 1;
+            if config.progress_interval > 0
+                && self.state.stats.nodes % config.progress_interval == 0
+            {
+                eprintln!("[progress] {}", self.state.stats);
             }
 
-            // Try each remaining letter at this frame
-            while frame.remaining_letters != 0 {
-                let letter = frame.remaining_letters.trailing_zeros() as u8;
-                frame.remaining_letters &= frame.remaining_letters - 1;
-
-                let list = lists.get(frame.cell.slot_id).unwrap();
-
-                state.push_level();
-                state.save_domain(frame.cell.slot_id);
-
-                // Restrict domain: keep only words with this letter at this position
-                let letter_bits = &list.letter_bits[frame.cell.pos][letter as usize];
-                state.domains[frame.cell.slot_id].intersect(letter_bits);
-
-                if state.domains[frame.cell.slot_id].is_empty() {
-                    state.stats.backtracks += 1;
-                    state.pop_level();
-                    continue;
-                }
-
-                // Propagate from the restricted slot
-                let prop_result = propagate(state, graph, lists, frame.cell.slot_id);
-
-                if prop_result {
-                    // Symmetry check
-                    if let Some((ca, cb)) = config.symmetry_break_cells {
-                        if !enforce_cell_symmetry(state, graph, lists, ca, cb) {
-                            state.stats.backtracks += 1;
-                            state.pop_level();
-                            continue; // try next letter
-                        }
+            match select_branch(self.problem, &self.state) {
+                Some(branch) => self.stack.push(SearchFrame {
+                    cell: branch.cell,
+                    remaining: branch.viable_mask,
+                    chosen: None,
+                }),
+                None => {
+                    self.report_solution();
+                    if config.max_solutions > 0
+                        && self.state.stats.solutions >= config.max_solutions
+                    {
+                        return false;
                     }
-                    // Record which letter we're exploring before descending
-                    frame.chosen_letter = letter;
-                    // Mark that we have an active child trail to pop later
-                    frame.child_trail_active = true;
-                    // Descend: go to the outer loop to explore the child node
-                    continue 'descend;
-                } else {
-                    state.stats.backtracks += 1;
                 }
-
-                state.pop_level();
             }
-
-            // All letters exhausted at this frame — pop it and backtrack further
-            stack.pop();
+            if self.split_is_due() {
+                self.sub_partitions = split(&mut self.stack, self.problem.grid);
+            }
+            if !self.advance() {
+                return true;
+            }
         }
     }
-}
 
-/// Build the path grid and description prefix from ancestor frames.
-/// Returns (path_grid, desc_prefix) where desc_prefix is "(...) + " or empty.
-fn build_path_grid(ancestors: &[SearchFrame], grid: &Grid) -> (String, String) {
-    let mut path_grid = grid.text.clone();
-    let mut desc_parts = Vec::new();
-    for frame in ancestors {
-        let (row, col) = grid.coords(frame.cell);
-        let letter_char = (b'A' + frame.chosen_letter) as char;
-        path_grid = set_letter_in_grid_text(&path_grid, row, col, letter_char);
-        desc_parts.push(format!("({},{})={}", row, col, letter_char));
-    }
-    let prefix = if desc_parts.is_empty() {
-        String::new()
-    } else {
-        desc_parts.join(" + ") + " + "
-    };
-    (path_grid, prefix)
-}
-
-/// Emit sub-partitions for each letter in `letter_mask` at the given cell.
-fn emit_sub_partitions(
-    out: &mut Vec<PartitionSpec>,
-    path_grid: &str,
-    path_desc: &str,
-    row: usize,
-    col: usize,
-    letter_mask: u32,
-    tag: &str,
-) {
-    for letter in letters(letter_mask) {
-        let letter_char = (b'A' + letter as u8) as char;
-        let sub_grid = set_letter_in_grid_text(path_grid, row, col, letter_char);
-        out.push(PartitionSpec {
-            grid_text: sub_grid,
-            seed_desc: format!("{}({},{})={} [{}]", path_desc, row, col, letter_char, tag),
-        });
-    }
-}
-
-/// Build sub-partitions from the remaining work on the search stack.
-///
-/// Iterates ALL frames in the stack. For each frame with remaining letters,
-/// builds a path grid from ancestors (frames 0..split_idx), creates one
-/// sub-partition per remaining letter, then zeroes `remaining_letters`.
-/// After this, the worker has no branching left — it finishes only the
-/// single current leaf path and returns in seconds.
-fn split_remaining_work(stack: &mut [SearchFrame], grid: &Grid) -> Vec<PartitionSpec> {
-    let mut sub_partitions = Vec::new();
-
-    for split_idx in 0..stack.len() {
-        let remaining = stack[split_idx].remaining_letters;
-        if remaining == 0 {
-            continue;
+    /// Move to the next node: the first untried letter that propagates, at the deepest
+    /// frame that has one. Returns false once nothing is left to try.
+    fn advance(&mut self) -> bool {
+        while let Some(frame) = self.stack.last_mut() {
+            if frame.chosen.take().is_some() {
+                self.state.pop_level();
+            }
+            while let Some(letter) = frame.next_letter() {
+                self.state.push_level();
+                // Restricting one slot is enough: propagation reaches the other.
+                if self
+                    .problem
+                    .restrict(&mut self.state, &[frame.cell], 1 << letter)
+                {
+                    frame.chosen = Some(letter);
+                    return true;
+                }
+                self.state.stats.backtracks += 1;
+                self.state.pop_level();
+            }
+            self.stack.pop();
         }
-        stack[split_idx].remaining_letters = 0;
-
-        let (path_grid, path_desc) = build_path_grid(&stack[..split_idx], grid);
-        let (row, col) = grid.coords(stack[split_idx].cell);
-        emit_sub_partitions(
-            &mut sub_partitions,
-            &path_grid,
-            &path_desc,
-            row,
-            col,
-            remaining,
-            "split",
-        );
+        false
     }
 
-    sub_partitions
+    /// Report the fill at a leaf, where every slot has one candidate, if it is valid.
+    fn report_solution(&mut self) {
+        match validate_fill(self.problem, &self.state) {
+            Some(words) => {
+                self.state.stats.solutions += 1;
+                (self.on_solution)(format_solution(self.problem.grid, &words));
+            }
+            None => self.state.stats.rejected += 1,
+        }
+    }
+
+    fn split_is_due(&self) -> bool {
+        let config = self.problem.config;
+        let nodes = self.state.stats.nodes;
+        (config.split_after_nodes > 0 && nodes >= config.split_after_nodes)
+            || (config.split_timeout_secs > 0
+                && nodes % 1_000 == 0
+                && self.started.elapsed().as_secs() >= config.split_timeout_secs)
+    }
+}
+
+/// Take every untried letter off the stack and make each a partition of its own. The
+/// search then ends as soon as it has unwound.
+fn split(stack: &mut [SearchFrame], grid: &Grid) -> Vec<PartitionSpec> {
+    let mut partitions = Vec::new();
+    let mut path = PartitionSpec::root(grid);
+    for frame in stack {
+        let cell = grid.coords(frame.cell);
+        let untried = letters(std::mem::take(&mut frame.remaining));
+        partitions.extend(untried.map(|letter| path.seed(cell, 1 << letter)));
+        if let Some(letter) = frame.chosen {
+            path = path.seed(cell, 1 << letter);
+        }
+    }
+    partitions
 }
 
 #[cfg(test)]
@@ -781,221 +426,29 @@ mod tests {
     }
 
     #[test]
-    fn test_split_remaining_work_basic() {
-        // Construct a mock stack and verify split_remaining_work produces correct sub-partitions.
-        let grid_str = "3 3\n...\n...\n...\n";
-        let grid = Grid::parse(grid_str).unwrap();
-
-        // Frame 0: slot 0, pos 0, currently exploring letter A (0), remaining B (1) and C (2)
-        // Frame 1: slot 1, pos 1, currently exploring letter D (3), no remaining
-        let mut stack = vec![
-            SearchFrame {
-                cell: SlotPos { slot_id: 0, pos: 0 },
-                remaining_letters: 0b110, // bits 1 (B) and 2 (C)
-                child_trail_active: true,
-                chosen_letter: 0, // A
-            },
-            SearchFrame {
-                cell: SlotPos { slot_id: 1, pos: 1 },
-                remaining_letters: 0,
-                child_trail_active: true,
-                chosen_letter: 3, // D
-            },
+    fn splitting_hands_off_every_untried_letter() {
+        let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
+        let frame = |pos, remaining, chosen| SearchFrame {
+            cell: SlotPos { slot_id: 0, pos },
+            remaining,
+            chosen,
+        };
+        // Exploring A then E, with B and C untried at the first cell, nothing at the
+        // second, and D and F at the third.
+        let mut stack = [
+            frame(0, 0b110, Some(0)),
+            frame(1, 0, Some(4)),
+            frame(2, 0b101000, None),
         ];
-
-        let subs = split_remaining_work(&mut stack, &grid);
-
-        // Should split at frame 0 (only frame with remaining_letters != 0)
-        assert_eq!(
-            subs.len(),
-            2,
-            "Expected 2 sub-partitions for letters B and C"
-        );
-        assert_eq!(
-            stack[0].remaining_letters, 0,
-            "remaining_letters should be zeroed"
-        );
-
-        // Each sub-partition should have the split letter applied at frame 0's cell
-        let (row, col) = grid.slots[0].cells[0];
-        for sp in &subs {
-            // The grid should have a letter at the split cell
-            let lines: Vec<&str> = sp.grid_text.lines().collect();
-            let data_line = lines[1]; // first data line (row 0)
-            let chars: Vec<char> = data_line.chars().collect();
-            assert!(
-                chars[col].is_ascii_uppercase(),
-                "Sub-partition grid should have a letter at ({},{}): got '{}'",
-                row,
-                col,
-                chars[col]
-            );
-        }
-
-        // Verify seed_desc mentions [split]
-        for sp in &subs {
-            assert!(
-                sp.seed_desc.contains("[split]"),
-                "seed_desc should contain [split]"
-            );
-        }
-    }
-
-    #[test]
-    fn test_split_remaining_work_with_ancestors() {
-        // Verify that ancestor frames' chosen_letter values are applied to the path grid.
-        let grid_str = "3 3\n...\n...\n...\n";
-        let grid = Grid::parse(grid_str).unwrap();
-
-        // Frame 0 is already exhausted (remaining=0), chosen_letter=E
-        // Frame 1 has remaining letters
-        let mut stack = vec![
-            SearchFrame {
-                cell: SlotPos { slot_id: 0, pos: 0 },
-                remaining_letters: 0,
-                child_trail_active: true,
-                chosen_letter: 4, // E
-            },
-            SearchFrame {
-                cell: SlotPos { slot_id: 1, pos: 0 },
-                remaining_letters: 0b1001, // A (0) and D (3)
-                child_trail_active: true,
-                chosen_letter: 5, // F (currently exploring)
-            },
-        ];
-
-        let subs = split_remaining_work(&mut stack, &grid);
-
-        assert_eq!(subs.len(), 2);
-        assert_eq!(stack[1].remaining_letters, 0);
-
-        // Each sub-partition should have ancestor's letter (E) applied
-        let (anc_row, anc_col) = grid.slots[0].cells[0];
-        for sp in &subs {
-            let lines: Vec<&str> = sp.grid_text.lines().collect();
-            let data_line = lines[1 + anc_row];
-            let chars: Vec<char> = data_line.chars().collect();
-            assert_eq!(
-                chars[anc_col], 'E',
-                "Ancestor letter E should be in sub-partition grid at ({},{})",
-                anc_row, anc_col
-            );
-        }
-
-        // Verify seed_desc includes ancestor path
-        for sp in &subs {
-            assert!(
-                sp.seed_desc
-                    .contains(&format!("({},{})=E", anc_row, anc_col)),
-                "seed_desc should mention ancestor: {}",
-                sp.seed_desc
-            );
-        }
-    }
-
-    #[test]
-    fn test_split_remaining_work_multiple_frames() {
-        // Verify that split_remaining_work splits ALL frames with remaining letters,
-        // not just the shallowest one.
-        let grid_str = "3 3\n...\n...\n...\n";
-        let grid = Grid::parse(grid_str).unwrap();
-
-        // Frame 0: remaining B,C (2 letters). Frame 1: remaining D,E,F (3 letters).
-        let mut stack = vec![
-            SearchFrame {
-                cell: SlotPos { slot_id: 0, pos: 0 },
-                remaining_letters: 0b110, // B (1) and C (2)
-                child_trail_active: true,
-                chosen_letter: 0, // A (currently exploring)
-            },
-            SearchFrame {
-                cell: SlotPos { slot_id: 1, pos: 0 },
-                remaining_letters: 0b111000, // D (3), E (4), F (5)
-                child_trail_active: true,
-                chosen_letter: 6, // G (currently exploring)
-            },
-        ];
-
-        let subs = split_remaining_work(&mut stack, &grid);
-
-        // 2 from frame 0 + 3 from frame 1 = 5 total
-        assert_eq!(subs.len(), 5, "Expected 5 sub-partitions from both frames");
-        assert_eq!(
-            stack[0].remaining_letters, 0,
-            "Frame 0 remaining should be zeroed"
-        );
-        assert_eq!(
-            stack[1].remaining_letters, 0,
-            "Frame 1 remaining should be zeroed"
-        );
-
-        // Frame 0 subs should NOT have ancestor letters (frame 0 is root)
-        // Frame 1 subs should have frame 0's chosen_letter (A) as ancestor
-        let (cell0_row, cell0_col) = grid.slots[0].cells[0];
-        let (cell1_row, cell1_col) = grid.slots[1].cells[0];
-
-        // First 2 subs are from frame 0 (B, C) — split cell is cell0
-        for sp in &subs[..2] {
-            let lines: Vec<&str> = sp.grid_text.lines().collect();
-            let chars: Vec<char> = lines[1 + cell0_row].chars().collect();
-            assert!(
-                chars[cell0_col] == 'B' || chars[cell0_col] == 'C',
-                "Frame 0 sub should have B or C at ({},{}): got '{}'",
-                cell0_row,
-                cell0_col,
-                chars[cell0_col]
-            );
-        }
-
-        // Last 3 subs are from frame 1 (D, E, F) — should include ancestor A at cell0
-        for sp in &subs[2..] {
-            let lines: Vec<&str> = sp.grid_text.lines().collect();
-            let chars0: Vec<char> = lines[1 + cell0_row].chars().collect();
-            assert_eq!(
-                chars0[cell0_col], 'A',
-                "Frame 1 sub should have ancestor A at ({},{}): got '{}'",
-                cell0_row, cell0_col, chars0[cell0_col]
-            );
-            let chars1: Vec<char> = lines[1 + cell1_row].chars().collect();
-            assert!(
-                chars1[cell1_col] == 'D' || chars1[cell1_col] == 'E' || chars1[cell1_col] == 'F',
-                "Frame 1 sub should have D/E/F at ({},{}): got '{}'",
-                cell1_row,
-                cell1_col,
-                chars1[cell1_col]
-            );
-        }
-    }
-
-    #[test]
-    fn test_split_remaining_work_empty_stack() {
-        let grid_str = "3 3\n...\n...\n...\n";
-        let grid = Grid::parse(grid_str).unwrap();
-        let mut stack: Vec<SearchFrame> = Vec::new();
-
-        let subs = split_remaining_work(&mut stack, &grid);
-        assert!(
-            subs.is_empty(),
-            "Empty stack should produce no sub-partitions"
-        );
-    }
-
-    #[test]
-    fn test_split_remaining_work_no_remaining() {
-        let grid_str = "3 3\n...\n...\n...\n";
-        let grid = Grid::parse(grid_str).unwrap();
-        let mut stack = vec![SearchFrame {
-            cell: SlotPos { slot_id: 0, pos: 0 },
-            remaining_letters: 0,
-            child_trail_active: true,
-            chosen_letter: 0,
-        }];
-
-        let subs = split_remaining_work(&mut stack, &grid);
-        assert!(
-            subs.is_empty(),
-            "No remaining letters should produce no sub-partitions"
-        );
+        let partitions = split(&mut stack, &grid);
+        let first_rows: Vec<&str> = partitions
+            .iter()
+            .map(|p| p.grid_text.lines().nth(1).unwrap())
+            .collect();
+        assert_eq!(first_rows, ["B..", "C..", "AED", "AEF"]);
+        assert_eq!(partitions[2].seed_desc, "(0,0)=A (0,1)=E (0,2)=D");
+        assert!(stack.iter().all(|frame| frame.remaining == 0));
+        assert!(split(&mut stack, &grid).is_empty());
     }
 
     #[test]
