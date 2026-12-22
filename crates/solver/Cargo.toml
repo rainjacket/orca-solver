@@ -12,4 +12,3 @@ workspace = true
 [dependencies]
 orca-core.workspace = true
 anyhow.workspace = true
-rayon.workspace = true

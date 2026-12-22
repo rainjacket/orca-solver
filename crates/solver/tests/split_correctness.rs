@@ -25,7 +25,11 @@ fn mid_search_split_preserves_solution_set() {
     // Baseline: exhaustive search without splitting.
     let baseline = solve_grid(&grid, &dict, &quiet, 0, None);
     assert!(baseline.exhausted);
-    let baseline_set: HashSet<String> = baseline.solutions.iter().map(|(g, _)| g.clone()).collect();
+    let baseline_set: HashSet<String> = baseline
+        .solutions
+        .iter()
+        .map(|s| s.grid_text.clone())
+        .collect();
     assert_eq!(baseline_set.len(), 4, "fixture has 4 known solutions");
 
     // Split almost immediately: the parent finishes only its current path and
@@ -42,13 +46,17 @@ fn mid_search_split_preserves_solution_set() {
 
     // The parent's solutions plus every sub-partition's solutions must equal
     // the baseline set exactly.
-    let mut combined: HashSet<String> = split.solutions.iter().map(|(g, _)| g.clone()).collect();
+    let mut combined: HashSet<String> = split
+        .solutions
+        .iter()
+        .map(|s| s.grid_text.clone())
+        .collect();
     for sp in &split.sub_partitions {
         let sp_grid = Grid::parse(&sp.grid_contents).expect("parse sub-partition");
         let sp_result = solve_grid(&sp_grid, &dict, &quiet, 0, None);
         assert!(sp_result.exhausted);
-        for (g, _) in &sp_result.solutions {
-            combined.insert(g.clone());
+        for s in sp_result.solutions {
+            combined.insert(s.grid_text);
         }
     }
     assert_eq!(

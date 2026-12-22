@@ -4,7 +4,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -13,8 +13,8 @@ use crossterm::{cursor, execute, terminal};
 use orca_core::dict::Dictionary;
 use orca_core::grid::Grid;
 use orca_solver::{
-    resolve_cell, solve_grid, solve_parallel, solve_parallel_with_progress, ParallelProgress,
-    SearchConfig,
+    resolve_cell, solve_grid_streaming, solve_parallel_streaming, ParallelProgress, SearchConfig,
+    Solution,
 };
 
 #[derive(Parser)]
@@ -244,7 +244,7 @@ fn interactive_fill() -> Result<()> {
         progress_interval: 0,
         symmetry_break_cells,
         split_timeout_secs,
-        split_after_nodes: 0,
+        ..SearchConfig::default()
     };
 
     print_fill_header(&grid, &dict, &config, disallow_shared_substring, threads);
@@ -347,7 +347,7 @@ fn cmd_fill(
         progress_interval,
         symmetry_break_cells,
         split_timeout_secs,
-        split_after_nodes: 0,
+        ..SearchConfig::default()
     };
 
     print_fill_header(&grid, &dict, &config, disallow_shared_substring, threads);
@@ -427,26 +427,69 @@ fn run_fill(
         config.clone()
     };
 
-    let (solutions, stats, exhausted) = if threads > 1 && is_tty {
-        run_parallel_with_display(grid_text, dict, &config, threads, disallow_shared_substring)
-    } else if threads > 1 {
-        let r = solve_parallel(grid_text, dict, &config, threads, disallow_shared_substring);
-        (r.solutions, r.stats, r.exhausted)
-    } else {
-        let r = solve_grid(grid, dict, &config, disallow_shared_substring, None);
-        (r.solutions, r.stats, r.exhausted)
+    let live_display = threads > 1 && is_tty;
+    // Printing solutions between redraws of the live display would garble both,
+    // so if they share the terminal, hold the solutions until it is gone.
+    let hold = live_display && std::io::stdout().is_terminal();
+    let keep = hold || !no_browser;
+    // (number found, grids kept for the browser or for printing later)
+    let found = Mutex::new((0u64, Vec::new()));
+    let on_solution = |solution: Solution| {
+        let mut found = found.lock().unwrap();
+        found.0 += 1;
+        if !hold {
+            print_solution(found.0, &solution.grid_text);
+        }
+        if keep {
+            found.1.push(solution.grid_text);
+        }
     };
 
-    for (i, (grid_text, _words)) in solutions.iter().enumerate() {
-        println!("--- Solution {} ---", i + 1);
-        println!("{}", grid_text);
-        println!();
+    let (stats, exhausted) = if threads > 1 {
+        let progress = ParallelProgress::new(threads);
+        let r = std::thread::scope(|scope| {
+            if live_display {
+                scope.spawn(|| show_progress(&progress));
+            }
+            solve_parallel_streaming(
+                grid_text,
+                dict,
+                &config,
+                threads,
+                disallow_shared_substring,
+                Some(&progress),
+                &on_solution,
+            )
+        });
+        (r.stats, r.exhausted)
+    } else {
+        let r = solve_grid_streaming(
+            grid,
+            dict,
+            &config,
+            disallow_shared_substring,
+            None,
+            &mut |s| on_solution(s),
+        );
+        (r.stats, r.exhausted)
+    };
+
+    let (_, solutions) = found.into_inner().unwrap();
+    if hold {
+        for (i, grid_text) in (1..).zip(&solutions) {
+            print_solution(i, grid_text);
+        }
     }
 
     if exhausted {
         eprintln!("Search exhausted. Total solutions: {}", stats.solutions);
     } else {
-        eprintln!("Stopped after {} solutions (max reached).", stats.solutions);
+        let reason = if config.max_solutions > 0 && stats.solutions >= config.max_solutions {
+            "max reached"
+        } else {
+            "search incomplete"
+        };
+        eprintln!("Stopped after {} solutions ({reason}).", stats.solutions);
     }
     eprintln!("Final stats: {}", stats);
 
@@ -495,6 +538,10 @@ fn format_count(n: u64) -> String {
     }
 }
 
+fn print_solution(number: u64, grid_text: &str) {
+    println!("--- Solution {number} ---\n{grid_text}\n");
+}
+
 /// Clear N lines of previously printed terminal output.
 fn clear_display(stderr: &mut std::io::Stderr, lines: u16) {
     if lines > 0 {
@@ -507,107 +554,79 @@ fn clear_display(stderr: &mut std::io::Stderr, lines: u16) {
     }
 }
 
-/// Run parallel search with live terminal display (progress bar + per-thread info).
-fn run_parallel_with_display(
-    grid_text: &str,
-    dict: &Dictionary,
-    config: &SearchConfig,
-    num_threads: usize,
-    disallow_shared_substring: usize,
-) -> (Vec<(String, Vec<String>)>, orca_solver::SolverStats, bool) {
-    let progress = Arc::new(ParallelProgress::new(num_threads));
+/// Redraw a progress bar and one line per thread every second until the search ends.
+fn show_progress(progress: &ParallelProgress) {
+    let mut stderr = std::io::stderr();
+    let mut lines_printed = 0u16;
+    let start = std::time::Instant::now();
 
-    // Spawn display thread
-    let display_progress = Arc::clone(&progress);
-    let display_handle = std::thread::spawn(move || {
-        let mut stderr = std::io::stderr();
-        let mut lines_printed = 0u16;
-        let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
 
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-
-            if !display_progress.running.load(Ordering::SeqCst) {
-                clear_display(&mut stderr, lines_printed);
-                break;
-            }
-
-            let completed = display_progress
-                .completed_partitions
-                .load(Ordering::Relaxed);
-            let total = display_progress.total_partitions.load(Ordering::Relaxed);
-
-            if total == 0 {
-                continue;
-            }
-
+        if !progress.running.load(Ordering::SeqCst) {
             clear_display(&mut stderr, lines_printed);
-
-            // Progress bar
-            let pct = (completed as f64 / total as f64 * 100.0).min(100.0);
-            let bar_width = 30;
-            let filled = (pct / 100.0 * bar_width as f64) as usize;
-            let bar: String = "=".repeat(filled)
-                + if filled < bar_width { ">" } else { "" }
-                + &" ".repeat(bar_width.saturating_sub(filled + 1));
-
-            let total_sol = display_progress.total_solutions.load(Ordering::Relaxed);
-            let total_nodes = display_progress.total_nodes.load(Ordering::Relaxed);
-            let elapsed = start.elapsed().as_secs_f64();
-            let nps = if elapsed > 0.0 {
-                total_nodes as f64 / elapsed
-            } else {
-                0.0
-            };
-
-            eprintln!(
-                "[{}] {}/{} partitions | {} sol | {} | {} n/s",
-                bar,
-                completed,
-                total,
-                total_sol,
-                format_elapsed(elapsed),
-                format_count(nps as u64),
-            );
-
-            // Per-thread info
-            let mut count = 1u16;
-            // Truncate to terminal width: a wrapped line would break the
-            // MoveUp bookkeeping and leave stale rows behind.
-            let width = crossterm::terminal::size()
-                .map(|(w, _)| w as usize)
-                .unwrap_or(120);
-            for (i, desc_mutex) in display_progress.thread_descriptions.iter().enumerate() {
-                if let Ok(guard) = desc_mutex.lock() {
-                    if guard.is_empty() {
-                        eprintln!("T{}: idle", i);
-                    } else {
-                        let desc: String = guard.chars().take(width.saturating_sub(8)).collect();
-                        eprintln!("T{}: {}", i, desc);
-                    }
-                } else {
-                    eprintln!("T{}: idle", i);
-                }
-                count += 1;
-            }
-            lines_printed = count;
-            stderr.flush().ok();
+            break;
         }
-    });
 
-    let r = solve_parallel_with_progress(
-        grid_text,
-        dict,
-        config,
-        num_threads,
-        disallow_shared_substring,
-        Arc::clone(&progress),
-    );
+        let completed = progress.completed_partitions.load(Ordering::Relaxed);
+        let total = progress.total_partitions.load(Ordering::Relaxed);
 
-    progress.running.store(false, Ordering::SeqCst);
-    display_handle.join().ok();
+        if total == 0 {
+            continue;
+        }
 
-    (r.solutions, r.stats, r.exhausted)
+        clear_display(&mut stderr, lines_printed);
+
+        // Progress bar
+        let pct = (completed as f64 / total as f64 * 100.0).min(100.0);
+        let bar_width = 30;
+        let filled = (pct / 100.0 * bar_width as f64) as usize;
+        let bar: String = "=".repeat(filled)
+            + if filled < bar_width { ">" } else { "" }
+            + &" ".repeat(bar_width.saturating_sub(filled + 1));
+
+        let total_sol = progress.total_solutions.load(Ordering::Relaxed);
+        let total_nodes = progress.total_nodes.load(Ordering::Relaxed);
+        let elapsed = start.elapsed().as_secs_f64();
+        let nps = if elapsed > 0.0 {
+            total_nodes as f64 / elapsed
+        } else {
+            0.0
+        };
+
+        eprintln!(
+            "[{}] {}/{} partitions | {} sol | {} | {} n/s",
+            bar,
+            completed,
+            total,
+            total_sol,
+            format_elapsed(elapsed),
+            format_count(nps as u64),
+        );
+
+        // Per-thread info
+        let mut count = 1u16;
+        // Truncate to terminal width: a wrapped line would break the
+        // MoveUp bookkeeping and leave stale rows behind.
+        let width = crossterm::terminal::size()
+            .map(|(w, _)| w as usize)
+            .unwrap_or(120);
+        for (i, desc_mutex) in progress.thread_descriptions.iter().enumerate() {
+            if let Ok(guard) = desc_mutex.lock() {
+                if guard.is_empty() {
+                    eprintln!("T{}: idle", i);
+                } else {
+                    let desc: String = guard.chars().take(width.saturating_sub(8)).collect();
+                    eprintln!("T{}: {}", i, desc);
+                }
+            } else {
+                eprintln!("T{}: idle", i);
+            }
+            count += 1;
+        }
+        lines_printed = count;
+        stderr.flush().ok();
+    }
 }
 
 // ---------------------------------------------------------------------------

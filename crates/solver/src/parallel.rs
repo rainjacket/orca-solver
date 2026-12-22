@@ -1,21 +1,20 @@
-//! Shared-queue parallel search: generates partitions, then executes each
-//! as an independent rayon task with mid-search splitting for load balancing.
+//! Shared-queue parallel search: generates partitions, then a fixed set of threads
+//! works through them, with mid-search splitting for load balancing.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use orca_core::dict::Dictionary;
 use orca_core::grid::Grid;
 
 use crate::partition::{generate_partitions, PartitionSpec};
-use crate::search::{solve_grid, SearchConfig};
+use crate::search::{solve_grid_streaming, SearchConfig, Solution};
 use crate::stats::SolverStats;
 
 /// Parallel search result containing solutions and merged stats.
 pub struct ParallelResult {
-    /// Filled grids as (grid_text, word_list) pairs.
-    pub solutions: Vec<(String, Vec<String>)>,
+    pub solutions: Vec<Solution>,
     /// Merged stats from all threads.
     pub stats: SolverStats,
     /// Whether search was exhaustive or stopped early.
@@ -24,7 +23,7 @@ pub struct ParallelResult {
 
 /// Shared progress state for multi-threaded search, readable by a display thread.
 pub struct ParallelProgress {
-    /// Per-thread description of the current partition (indexed by rayon thread index).
+    /// Per-thread description of the current partition (indexed by thread).
     pub thread_descriptions: Vec<Mutex<String>>,
     /// Number of partitions completed so far.
     pub completed_partitions: AtomicU64,
@@ -53,10 +52,84 @@ impl ParallelProgress {
     }
 }
 
+/// Partitions waiting to be searched, and how many are being searched right now.
+/// A running partition may add more, so the work is only done when both are zero.
+struct WorkQueue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+struct QueueState {
+    waiting: VecDeque<PartitionSpec>,
+    active: usize,
+}
+
+impl WorkQueue {
+    fn new(specs: Vec<PartitionSpec>) -> Self {
+        WorkQueue {
+            state: Mutex::new(QueueState {
+                waiting: specs.into(),
+                active: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait for a partition. Returns `None` once there will be no more. The partition
+    /// counts as active until the returned guard is dropped.
+    fn next(&self) -> Option<(PartitionSpec, ActiveGuard<'_>)> {
+        let mut state = self.lock();
+        loop {
+            if let Some(spec) = state.waiting.pop_front() {
+                state.active += 1;
+                return Some((spec, ActiveGuard(self)));
+            }
+            if state.active == 0 {
+                return None;
+            }
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn add(&self, specs: impl Iterator<Item = PartitionSpec>) {
+        self.lock().waiting.extend(specs);
+        self.changed.notify_all();
+    }
+}
+
+struct ActiveGuard<'a>(&'a WorkQueue);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.active -= 1;
+        if std::thread::panicking() {
+            // The panic will reach the caller once the other threads stop, so
+            // don't let them start anything new.
+            state.waiting.clear();
+        }
+        drop(state);
+        self.0.changed.notify_all();
+    }
+}
+
+/// Tells watchers the search is over, however it ends.
+struct FinishGuard<'a>(&'a ParallelProgress);
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Run parallel search with partition splitting.
 ///
-/// Self-contained: parses the grid, generates partitions, then executes
-/// each partition as an independent rayon work item.
+/// Self-contained: parses the grid, generates partitions, then searches
+/// them on `num_threads` threads.
 pub fn solve_parallel(
     grid_text: &str,
     dict: &Dictionary,
@@ -64,43 +137,36 @@ pub fn solve_parallel(
     num_threads: usize,
     disallow_shared_substring: usize,
 ) -> ParallelResult {
-    solve_parallel_inner(
+    let solutions = Mutex::new(Vec::new());
+    let result = solve_parallel_streaming(
         grid_text,
         dict,
         config,
         num_threads,
         disallow_shared_substring,
         None,
-    )
+        &|solution| solutions.lock().unwrap().push(solution),
+    );
+    ParallelResult {
+        solutions: solutions.into_inner().unwrap(),
+        ..result
+    }
 }
 
-/// Like `solve_parallel`, but with shared progress state for a display thread.
-pub fn solve_parallel_with_progress(
+/// Like [`solve_parallel`], but passes each solution to `on_solution` as it is found
+/// instead of returning them all in `ParallelResult::solutions`. `on_solution` is
+/// called from the search threads, possibly at the same time. `progress` can be
+/// watched from another thread.
+pub fn solve_parallel_streaming(
     grid_text: &str,
     dict: &Dictionary,
     config: &SearchConfig,
     num_threads: usize,
     disallow_shared_substring: usize,
-    progress: Arc<ParallelProgress>,
+    progress: Option<&ParallelProgress>,
+    on_solution: &(dyn Fn(Solution) + Sync),
 ) -> ParallelResult {
-    solve_parallel_inner(
-        grid_text,
-        dict,
-        config,
-        num_threads,
-        disallow_shared_substring,
-        Some(progress),
-    )
-}
-
-fn solve_parallel_inner(
-    grid_text: &str,
-    dict: &Dictionary,
-    config: &SearchConfig,
-    num_threads: usize,
-    disallow_shared_substring: usize,
-    progress: Option<Arc<ParallelProgress>>,
-) -> ParallelResult {
+    let _finish = progress.map(FinishGuard);
     let mut stats = SolverStats::new();
     stats.start();
 
@@ -114,237 +180,119 @@ fn solve_parallel_inner(
         };
     }
 
-    // Generate partitions.
-    // For local parallel, cap at ~16x threads — enough for good load balancing
+    // For local parallel, cap at ~16x threads: enough for good load balancing
     // without excessive partition generation overhead.
-    let max_partitions = num_threads * 16;
-    let partition_specs = generate_partitions(
+    let specs = generate_partitions(
         grid_text,
         dict,
+        config,
         disallow_shared_substring,
-        max_partitions,
+        num_threads * 16,
         None,
     );
-
-    let initial_count = partition_specs.len();
-
-    // Initialize progress tracking if provided
-    if let Some(ref p) = progress {
+    if let Some(p) = progress {
         p.total_partitions
-            .store(initial_count as u64, Ordering::Relaxed);
+            .store(specs.len() as u64, Ordering::Relaxed);
     }
 
-    // Shared work queue with a condition variable for idle workers
-    let queue: Arc<(Mutex<VecDeque<PartitionSpec>>, Condvar)> =
-        Arc::new((Mutex::new(VecDeque::from(partition_specs)), Condvar::new()));
-    let active_workers = Arc::new(AtomicU64::new(0));
-    let total_solutions = Arc::new(AtomicU64::new(0));
-    // Set when any partition is discarded unexecuted (solution cap reached,
-    // or a sub-partition failed to parse). If set, the search must not be
-    // reported as exhausted — part of the space was never explored.
-    let dropped_work = Arc::new(AtomicBool::new(false));
+    let queue = WorkQueue::new(specs);
+    let found = AtomicU64::new(0);
+    // Set when any part of the space is left unexplored: a partition stopped early
+    // or was never started, or a solution beyond the cap was discarded.
+    let incomplete = AtomicBool::new(false);
+    let merged_stats = Mutex::new(SolverStats::new());
+    let config = SearchConfig {
+        progress_interval: 0,
+        split_after_nodes: 0,
+        ..config.clone()
+    };
+    let cap = match config.max_solutions {
+        0 => u64::MAX,
+        n => n,
+    };
+    let describe = |thread: usize, text: &str| {
+        if let Some(slot) = progress.and_then(|p| p.thread_descriptions.get(thread)) {
+            *slot.lock().unwrap() = text.to_string();
+        }
+    };
 
-    // Collected results from all threads
-    let results: Arc<Mutex<Vec<(Vec<(String, Vec<String>)>, SolverStats, bool)>>> =
-        Arc::new(Mutex::new(Vec::new()));
-
-    // Configure rayon thread pool
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build()
-        .expect("Failed to create rayon thread pool");
-
-    let split_timeout = config.split_timeout_secs;
-
-    pool.scope(|s| {
-        for _ in 0..num_threads {
-            let queue = Arc::clone(&queue);
-            let active_workers = Arc::clone(&active_workers);
-            let total_solutions = Arc::clone(&total_solutions);
-
-            let results = Arc::clone(&results);
-            let dropped_work = Arc::clone(&dropped_work);
-            let progress = progress.clone();
-            let config = SearchConfig {
-                max_solutions: config.max_solutions,
-                progress_interval: 0,
-                symmetry_break_cells: config.symmetry_break_cells.clone(),
-                split_timeout_secs: split_timeout,
-                split_after_nodes: 0,
-            };
-
-            s.spawn(move |_| {
-                loop {
-                    // Try to get work from the queue
-                    let spec = {
-                        let (lock, cvar) = &*queue;
-                        let mut q = lock.lock().unwrap();
-                        loop {
-                            if let Some(spec) = q.pop_front() {
-                                active_workers.fetch_add(1, Ordering::SeqCst);
-                                break Some(spec);
-                            }
-                            // No work available — are all workers idle?
-                            if active_workers.load(Ordering::SeqCst) == 0 {
-                                // No work and nobody producing more — we're done
-                                cvar.notify_all();
-                                break None;
-                            }
-                            // Wait for new work or termination
-                            q = cvar.wait(q).unwrap();
-                        }
-                    };
-
-                    let spec = match spec {
-                        Some(s) => s,
-                        None => {
-                            // Clear this thread's description when done
-                            if let Some(ref p) = progress {
-                                let thread_idx = rayon::current_thread_index().unwrap_or(0);
-                                if thread_idx < p.thread_descriptions.len() {
-                                    p.thread_descriptions[thread_idx].lock().unwrap().clear();
-                                }
-                            }
-                            return;
-                        }
-                    };
-
-                    // Solution cap reached: discard this partition unexecuted,
-                    // and record that the search is no longer exhaustive.
-                    if config.max_solutions > 0
-                        && total_solutions.load(Ordering::Relaxed) >= config.max_solutions
-                    {
-                        dropped_work.store(true, Ordering::Relaxed);
-                        active_workers.fetch_sub(1, Ordering::SeqCst);
-                        let (_, cvar) = &*queue;
-                        cvar.notify_all();
-                        continue;
-                    }
-
-                    let part_grid = match Grid::parse(&spec.grid_text) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            eprintln!("[parallel] Failed to parse partition: {}", e);
-                            dropped_work.store(true, Ordering::Relaxed);
-                            active_workers.fetch_sub(1, Ordering::SeqCst);
-                            let (_, cvar) = &*queue;
-                            cvar.notify_all();
-                            continue;
-                        }
-                    };
-
-                    // Update thread description for display
-                    if let Some(ref p) = progress {
-                        let thread_idx = rayon::current_thread_index().unwrap_or(0);
-                        if thread_idx < p.thread_descriptions.len() {
-                            *p.thread_descriptions[thread_idx].lock().unwrap() =
-                                spec.seed_desc.clone();
-                        }
-                    }
-
-                    let grid_text_for_split = if split_timeout > 0 {
-                        Some(spec.grid_text.as_str())
-                    } else {
-                        None
-                    };
-
-                    let result = solve_grid(
-                        &part_grid,
-                        dict,
-                        &config,
-                        disallow_shared_substring,
-                        grid_text_for_split,
-                    );
-
-                    // Feed sub-partitions back into the queue
-                    if !result.sub_partitions.is_empty() {
-                        let count = result.sub_partitions.len();
-                        let (lock, cvar) = &*queue;
-                        let mut q = lock.lock().unwrap();
-                        for sub in result.sub_partitions {
-                            q.push_back(PartitionSpec {
-                                grid_text: sub.grid_contents,
-                                seed_desc: sub.seed_desc,
-                                seed_cells: vec![],
-                            });
-                        }
-                        drop(q);
-
-                        if let Some(ref p) = progress {
-                            p.total_partitions
-                                .fetch_add(count as u64, Ordering::Relaxed);
-                        }
-                        cvar.notify_all();
-                    }
-
-                    let sol_count = result.solutions.len() as u64;
-                    if sol_count > 0 {
-                        total_solutions.fetch_add(sol_count, Ordering::Relaxed);
-                    }
-
-                    let nodes = result.stats.nodes;
-
-                    // Update progress counters for display thread
-                    if let Some(ref p) = progress {
-                        p.completed_partitions.fetch_add(1, Ordering::Relaxed);
-                        p.total_nodes.fetch_add(nodes, Ordering::Relaxed);
-                        p.total_solutions.fetch_add(sol_count, Ordering::Relaxed);
-                    }
-
-                    results.lock().unwrap().push((
-                        result.solutions,
-                        result.stats,
-                        result.exhausted,
-                    ));
-
-                    // Mark done, wake waiters
-                    active_workers.fetch_sub(1, Ordering::SeqCst);
-                    let (_, cvar) = &*queue;
-                    cvar.notify_all();
+    let work = |thread: usize| {
+        while let Some((spec, _active)) = queue.next() {
+            if config.cancelled() || found.load(Ordering::Relaxed) >= cap {
+                incomplete.store(true, Ordering::Relaxed);
+                continue;
+            }
+            let part_grid = match Grid::parse(&spec.grid_text) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[parallel] Failed to parse partition: {}", e);
+                    incomplete.store(true, Ordering::Relaxed);
+                    continue;
                 }
-            });
+            };
+            describe(thread, &spec.seed_desc);
+
+            let result = solve_grid_streaming(
+                &part_grid,
+                dict,
+                &config,
+                disallow_shared_substring,
+                (config.split_timeout_secs > 0).then_some(spec.grid_text.as_str()),
+                &mut |solution| {
+                    // Each partition applies the cap to itself only.
+                    if found.fetch_add(1, Ordering::Relaxed) >= cap {
+                        incomplete.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if let Some(p) = progress {
+                        p.total_solutions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    on_solution(solution);
+                },
+            );
+
+            if let Some(p) = progress {
+                p.total_partitions
+                    .fetch_add(result.sub_partitions.len() as u64, Ordering::Relaxed);
+                p.completed_partitions.fetch_add(1, Ordering::Relaxed);
+                p.total_nodes
+                    .fetch_add(result.stats.nodes, Ordering::Relaxed);
+            }
+            queue.add(result.sub_partitions.into_iter().map(|sub| PartitionSpec {
+                grid_text: sub.grid_contents,
+                seed_desc: sub.seed_desc,
+                seed_cells: vec![],
+            }));
+            if !result.exhausted {
+                incomplete.store(true, Ordering::Relaxed);
+            }
+            merged_stats.lock().unwrap().merge(&result.stats);
+        }
+        describe(thread, "");
+    };
+    std::thread::scope(|scope| {
+        for thread in 0..num_threads {
+            let work = &work;
+            scope.spawn(move || work(thread));
         }
     });
 
-    // Signal completion
-    if let Some(ref p) = progress {
-        p.running.store(false, Ordering::SeqCst);
-    }
-
-    // Merge results
-    let results = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
-    let mut all_solutions = Vec::new();
-    let mut merged_stats = SolverStats::new();
-    merged_stats.start_time = stats.start_time;
-    let mut all_exhausted = !dropped_work.load(Ordering::Relaxed);
-
-    for (solutions, part_stats, exhausted) in results {
-        all_solutions.extend(solutions);
-        merged_stats.merge(&part_stats);
-        if !exhausted {
-            all_exhausted = false;
-        }
-    }
-
-    // Workers cap per-partition, so the merged total can overshoot; honor the
-    // requested cap exactly, like the sequential search does. Truncating means
-    // solutions beyond the cap exist, so the result is not exhaustive.
-    if config.max_solutions > 0 && all_solutions.len() as u64 > config.max_solutions {
-        all_solutions.truncate(config.max_solutions as usize);
-        all_exhausted = false;
-    }
-
+    let mut merged = merged_stats.into_inner().unwrap();
+    merged.start_time = stats.start_time;
+    merged.solutions = found.into_inner().min(cap);
     ParallelResult {
-        solutions: all_solutions,
-        stats: merged_stats,
-        exhausted: all_exhausted,
+        solutions: Vec::new(),
+        stats: merged,
+        exhausted: !incomplete.into_inner(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::solve_grid;
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     /// 3x3 fixture with known solutions: TIN/ACE/PET (columns TAP/ICE/NET)
     /// and its transpose. All six words are distinct, so both fills pass the
@@ -372,8 +320,8 @@ mod tests {
 
         let par = solve_parallel(grid_text, &dict, &quiet_config(), 2, 0);
         assert!(par.exhausted);
-        let seq_set: HashSet<&str> = seq.solutions.iter().map(|(g, _)| g.as_str()).collect();
-        let par_set: HashSet<&str> = par.solutions.iter().map(|(g, _)| g.as_str()).collect();
+        let seq_set: HashSet<&str> = seq.solutions.iter().map(|s| s.grid_text.as_str()).collect();
+        let par_set: HashSet<&str> = par.solutions.iter().map(|s| s.grid_text.as_str()).collect();
         assert_eq!(seq_set, par_set);
     }
 
@@ -389,5 +337,38 @@ mod tests {
         let par = solve_parallel(grid_text, &dict, &config, 2, 0);
         assert_eq!(par.solutions.len(), 1);
         assert!(!par.exhausted);
+    }
+
+    #[test]
+    #[should_panic(expected = "a scoped thread panicked")]
+    fn a_panicking_thread_does_not_hang_the_others() {
+        let (grid_text, dict) = fixture();
+        let progress = ParallelProgress::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while progress.running.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            });
+            let config = quiet_config();
+            solve_parallel_streaming(grid_text, &dict, &config, 3, 0, Some(&progress), &|_| {
+                panic!("callback failed")
+            });
+        });
+    }
+
+    #[test]
+    fn cancelled_searches_stop_and_are_not_exhausted() {
+        let (grid_text, dict) = fixture();
+        let config = SearchConfig {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..quiet_config()
+        };
+        let par = solve_parallel(grid_text, &dict, &config, 2, 0);
+        assert!(!par.exhausted && par.solutions.is_empty());
+        let grid = Grid::parse(grid_text).unwrap();
+        let seq = solve_grid(&grid, &dict, &config, 0, None);
+        assert!(!seq.exhausted && seq.solutions.is_empty());
+        assert_eq!(seq.stats.nodes, 0);
     }
 }

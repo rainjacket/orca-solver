@@ -4,13 +4,16 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
+use std::rc::Rc;
 
 use orca_core::dict::Dictionary;
-use orca_core::grid::{set_cell_in_grid_text, set_letter_in_grid_text, Grid};
+use orca_core::grid::{set_cell_in_grid_text, Grid};
 
-use crate::propagate::propagate_from_slots;
-use crate::search::{prepare_search, select_branch, PrepareOutcome, PreparedSearch};
-use crate::state::{SlotDomain, Trail};
+use crate::propagate::{enforce_cell_symmetry, propagate_from_slots};
+use crate::search::{
+    prepare_search, select_branch, BranchPoint, PrepareOutcome, PreparedSearch, SearchConfig,
+};
+use crate::state::{PackedDomains, SolverState, Trail};
 
 /// A cell seeded during partition splitting.
 #[derive(Debug, Clone)]
@@ -48,10 +51,20 @@ fn partition_weight(state: &crate::state::SolverState, grid: &Grid) -> f64 {
 /// A partition candidate in the priority queue, ordered by work estimate (highest first).
 struct QueueEntry {
     weight: f64,
-    domains: Vec<SlotDomain>,
+    /// The parent's domains, shared by all its children. Most entries are never
+    /// split, so each one's own domains are rebuilt from these only when needed.
+    parent: Rc<PackedDomains>,
+    /// The branch that led from the parent to here. `None` for the root.
+    restriction: Option<Restriction>,
     grid_text: String,
     seed_desc: String,
     seed_cells: Vec<SeedCell>,
+}
+
+/// A branching cell limited to some letters, in both slots that cross there.
+struct Restriction {
+    affected: [(usize, usize); 2],
+    letters: u32,
 }
 
 impl Eq for QueueEntry {}
@@ -82,11 +95,15 @@ impl Ord for QueueEntry {
 /// This produces much more balanced partitions than fixed-depth splitting:
 /// easy branches get split less, hard branches get split more.
 ///
+/// Applies the same symmetry constraint as the search (`config.symmetry_break_cells`),
+/// so no partition is spent on a branch that every worker would discard at once.
+///
 /// If `prepared` is provided, reuses the already-computed search state.
 /// Otherwise, parses the grid and runs `prepare_search` internally.
 pub fn generate_partitions(
     grid_text: &str,
     dict: &Dictionary,
+    config: &SearchConfig,
     disallow_shared_substring: usize,
     max_partitions: usize,
     prepared: Option<PreparedSearch>,
@@ -113,177 +130,82 @@ pub fn generate_partitions(
     };
 
     let graph = prepared.graph;
-    let mut root_state = prepared.state;
+    let mut state = prepared.state;
+    // Splitting starts here: nothing before this point is ever undone.
+    state.trail = Trail::default();
 
-    // Clear trail — not needed for partition splitting
-    root_state.trail = Trail::default();
-
-    let root_weight = partition_weight(&root_state, &grid);
-
-    // Extract root domains; the rest of root_state becomes a shared "shell"
-    // that provides prop_scratch, stats, etc. for function calls.
-    // Entry domains are swapped into the shell before each call.
-    let root_domains = std::mem::take(&mut root_state.domains);
-    let mut shell = root_state;
+    let symmetric = |state: &mut SolverState| match &config.symmetry_break_cells {
+        Some((a, b)) => enforce_cell_symmetry(state, &graph, dict, &grid, a, b),
+        None => true,
+    };
+    if !symmetric(&mut state) {
+        return single;
+    }
+    let apply = |state: &mut SolverState, r: &Restriction| {
+        restrict_cell(state, dict, &grid, r)
+            && propagate_from_slots(
+                state,
+                &graph,
+                dict,
+                &grid,
+                &r.affected.map(|(slot, _)| slot),
+            )
+            && symmetric(state)
+    };
 
     let mut heap: BinaryHeap<QueueEntry> = BinaryHeap::new();
     let mut finished: Vec<PartitionSpec> = Vec::new();
     let mut splits = 0u64;
 
     heap.push(QueueEntry {
-        weight: root_weight,
-        domains: root_domains,
+        weight: partition_weight(&state, &grid),
+        parent: Rc::new(PackedDomains::pack(&state.domains, &grid)),
+        restriction: None,
         grid_text: grid_text.to_string(),
         seed_desc: String::new(),
         seed_cells: Vec::new(),
     });
 
-    while let Some(mut entry) = heap.pop() {
-        let total = heap.len() + finished.len() + 1; // +1 for the entry we just popped
-
-        // Swap entry domains into shell for branch selection
-        std::mem::swap(&mut shell.domains, &mut entry.domains);
-
-        // Select the best crossing cell to split on
-        let branch = match select_branch(&shell, &graph, dict, &grid) {
-            Some(c) => c,
-            None => {
-                // Swap back before emitting
-                std::mem::swap(&mut shell.domains, &mut entry.domains);
-                emit_finished(&mut finished, entry);
-                continue;
-            }
-        };
-
-        // Swap parent domains back out of shell
-        std::mem::swap(&mut shell.domains, &mut entry.domains);
-
-        // Extract viable letters from bitmask
-        let mut viable_letters = Vec::new();
-        let mut mask = branch.viable_mask;
-        while mask != 0 {
-            viable_letters.push(mask.trailing_zeros() as u8);
-            mask &= mask - 1;
-        }
-        let num_children = viable_letters.len();
-
-        // How many new children can we afford?  total already counts the
-        // entry we popped; splitting replaces it with N children.
-        let budget = max_partitions.saturating_sub(total - 1);
+    while let Some(entry) = heap.pop() {
+        // Splitting replaces this entry with up to `budget` children.
+        let budget = max_partitions.saturating_sub(heap.len() + finished.len());
         if budget < 2 {
             emit_finished(&mut finished, entry);
             continue;
         }
 
-        // Group viable letters into `budget` buckets when there are more
-        // viable letters than the budget allows.  Each bucket becomes one
-        // child whose domain is the union of the per-letter restrictions.
-        let groups: Vec<Vec<u8>> = if num_children <= budget {
-            // One letter per group — the common case.
-            viable_letters.iter().map(|&l| vec![l]).collect()
-        } else {
-            let mut gs: Vec<Vec<u8>> = (0..budget).map(|_| Vec::new()).collect();
-            for (i, &l) in viable_letters.iter().enumerate() {
-                gs[i % budget].push(l);
-            }
-            gs
+        // `state` is shared by all entries; load this one's domains into it.
+        entry.parent.unpack(&mut state.domains, &grid);
+        if let Some(restriction) = &entry.restriction {
+            let viable = apply(&mut state, restriction);
+            debug_assert!(viable, "only viable children are queued");
+        }
+        let Some(branch) = select_branch(&state, &graph, dict, &grid, config.crossing_scan_limit)
+        else {
+            emit_finished(&mut finished, entry);
+            continue;
         };
 
         splits += 1;
-
-        // Split: create one child per group via incremental state update
-        for group in &groups {
-            // Build grid text and description for this group
-            let (child_grid, child_desc, child_seeds) = if group.len() == 1 {
-                let letter = group[0];
-                let ch = (letter + b'A') as char;
-                let g = set_letter_in_grid_text(&entry.grid_text, branch.row, branch.col, ch);
-                let d = if entry.seed_desc.is_empty() {
-                    format!("({},{})={}", branch.row, branch.col, ch)
-                } else {
-                    format!("{} ({},{})={}", entry.seed_desc, branch.row, branch.col, ch)
-                };
-                let mut seeds = entry.seed_cells.clone();
-                seeds.push(SeedCell {
-                    row: branch.row,
-                    col: branch.col,
-                    letter: ch,
-                });
-                (g, d, seeds)
-            } else {
-                let subset: String = group.iter().map(|&l| (l + b'A') as char).collect();
-                let bracket = format!("[{}]", subset);
-                let g = set_cell_in_grid_text(&entry.grid_text, branch.row, branch.col, &bracket);
-                let d = if entry.seed_desc.is_empty() {
-                    format!("({},{})={}", branch.row, branch.col, bracket)
-                } else {
-                    format!(
-                        "{} ({},{})={}",
-                        entry.seed_desc, branch.row, branch.col, bracket
-                    )
-                };
-                // Multi-letter group: no seed_cells (not a fixed assignment)
-                (g, d, entry.seed_cells.clone())
+        let domains = Rc::new(PackedDomains::pack(&state.domains, &grid));
+        for letters in group_letters(branch.viable_mask, budget) {
+            state.push_level();
+            let restriction = Restriction {
+                affected: branch.affected,
+                letters,
             };
-
-            // Clone parent domains and restrict at affected slots.
-            // For a single letter, AND with that letter's bitset.
-            // For multiple letters, AND with the union of their bitsets.
-            let mut child_domains = entry.domains.clone();
-            let mut contradiction = false;
-
-            for &(slot_id, pos_in_slot) in &branch.affected {
-                let slot_len = grid.slots[slot_id].len;
-                if let Some(bucket) = dict.bucket(slot_len) {
-                    if group.len() == 1 {
-                        child_domains[slot_id]
-                            .intersect(&bucket.letter_bits[pos_in_slot][group[0] as usize]);
-                    } else {
-                        // Union the letter_bits for all letters in the group
-                        let first = &bucket.letter_bits[pos_in_slot][group[0] as usize];
-                        let mut combined = first.clone();
-                        for &l in &group[1..] {
-                            combined.or_with(&bucket.letter_bits[pos_in_slot][l as usize]);
-                        }
-                        child_domains[slot_id].intersect(&combined);
-                    }
-                    if child_domains[slot_id].is_empty() {
-                        contradiction = true;
-                        break;
-                    }
-                } else {
-                    contradiction = true;
-                    break;
-                }
+            if apply(&mut state, &restriction) {
+                let (grid_text, seed_desc, seed_cells) = seed_cell(&entry, &branch, letters);
+                heap.push(QueueEntry {
+                    weight: partition_weight(&state, &grid),
+                    parent: Rc::clone(&domains),
+                    restriction: Some(restriction),
+                    grid_text,
+                    seed_desc,
+                    seed_cells,
+                });
             }
-
-            if contradiction {
-                continue;
-            }
-
-            // Swap child domains into shell for propagation
-            std::mem::swap(&mut shell.domains, &mut child_domains);
-
-            let changed_slots: Vec<usize> = branch.affected.iter().map(|&(sid, _)| sid).collect();
-            let prop_result = propagate_from_slots(&mut shell, &graph, dict, &grid, &changed_slots);
-
-            if !prop_result {
-                std::mem::swap(&mut shell.domains, &mut child_domains);
-                continue;
-            }
-
-            let child_weight = partition_weight(&shell, &grid);
-
-            // Swap child domains back out of shell
-            std::mem::swap(&mut shell.domains, &mut child_domains);
-
-            heap.push(QueueEntry {
-                weight: child_weight,
-                domains: child_domains,
-                grid_text: child_grid,
-                seed_desc: child_desc,
-                seed_cells: child_seeds,
-            });
+            state.pop_level();
         }
     }
 
@@ -306,6 +228,62 @@ pub fn generate_partitions(
     finished
 }
 
+/// Deal the letters in `mask` into at most `max_groups` groups: normally one letter
+/// each, more when the partition budget is nearly used up.
+fn group_letters(mask: u32, max_groups: usize) -> Vec<u32> {
+    let mut groups = vec![0u32; max_groups.min(mask.count_ones() as usize)];
+    let letters = (0..26).map(|l| 1u32 << l).filter(|bit| mask & bit != 0);
+    for (i, bit) in letters.enumerate() {
+        let group = i % groups.len();
+        groups[group] |= bit;
+    }
+    groups
+}
+
+/// Keep only words allowed by `restriction`. Returns false if a slot has none left.
+fn restrict_cell(
+    state: &mut SolverState,
+    dict: &Dictionary,
+    grid: &Grid,
+    restriction: &Restriction,
+) -> bool {
+    restriction.affected.iter().all(|&(slot_id, pos)| {
+        let Some(bucket) = dict.bucket(grid.slots[slot_id].len) else {
+            return false;
+        };
+        state.save_domain(slot_id);
+        state.domains[slot_id].restrict_letters(bucket, pos, restriction.letters);
+        !state.domains[slot_id].is_empty()
+    })
+}
+
+/// The grid text, description and seeds of `parent` with the branching cell limited
+/// to `letters`.
+fn seed_cell(
+    parent: &QueueEntry,
+    branch: &BranchPoint,
+    letters: u32,
+) -> (String, String, Vec<SeedCell>) {
+    let (row, col) = (branch.row, branch.col);
+    let mut token: String = ('A'..='Z')
+        .enumerate()
+        .filter(|(i, _)| letters & (1 << i) != 0)
+        .map(|(_, letter)| letter)
+        .collect();
+    let mut seed_cells = parent.seed_cells.clone();
+    if letters.count_ones() == 1 {
+        let letter = token.chars().next().unwrap();
+        seed_cells.push(SeedCell { row, col, letter });
+    } else {
+        // Not a fixed assignment, so not a seed cell.
+        token = format!("[{token}]");
+    }
+    let grid_text = set_cell_in_grid_text(&parent.grid_text, row, col, &token);
+    let sep = if parent.seed_desc.is_empty() { "" } else { " " };
+    let desc = format!("{}{sep}({row},{col})={token}", parent.seed_desc);
+    (grid_text, desc, seed_cells)
+}
+
 fn emit_finished(finished: &mut Vec<PartitionSpec>, entry: QueueEntry) {
     finished.push(PartitionSpec {
         grid_text: entry.grid_text,
@@ -322,6 +300,7 @@ fn emit_finished(finished: &mut Vec<PartitionSpec>, entry: QueueEntry) {
 mod tests {
     use super::*;
 
+    use crate::search::{resolve_cell, solve_grid};
     use crate::test_utils::test_dict;
 
     #[test]
@@ -329,12 +308,13 @@ mod tests {
         let dict = test_dict();
         let grid_str = "3 3\n...\n...\n...\n";
 
-        let uncapped = generate_partitions(grid_str, &dict, 0, 1000, None);
+        let uncapped =
+            generate_partitions(grid_str, &dict, &SearchConfig::default(), 0, 1000, None);
         if uncapped.len() <= 2 {
             return;
         }
 
-        let specs = generate_partitions(grid_str, &dict, 0, 2, None);
+        let specs = generate_partitions(grid_str, &dict, &SearchConfig::default(), 0, 2, None);
         assert!(
             specs.len() >= 2,
             "max_partitions=2 should produce at least 2 partitions (uncapped={}), got {}",
@@ -346,5 +326,57 @@ mod tests {
             "max_partitions=2 should produce at most 2 partitions, got {}",
             specs.len()
         );
+    }
+
+    #[test]
+    fn groups_cover_every_letter_once() {
+        let mask = 0b1011_0110_0001;
+        for max_groups in 2..10 {
+            let groups = group_letters(mask, max_groups);
+            assert_eq!(groups.len(), max_groups.min(6));
+            assert!(groups.iter().all(|&g| g != 0));
+            assert_eq!(groups.iter().sum::<u32>(), mask);
+        }
+    }
+
+    /// Every partition must be searchable, and together they must give exactly the
+    /// fills of the undivided search.
+    #[test]
+    fn symmetry_breaking_leaves_no_dead_partitions() {
+        // A third of all three-letter words over A-E.
+        let words = (0..125).filter(|i| i % 3 == 0);
+        let letter = |i: usize| (b'A' + (i % 5) as u8) as char;
+        let text: String = words
+            .map(|i| format!("{}{}{};50\n", letter(i / 25), letter(i / 5), letter(i)))
+            .collect();
+        let dict = Dictionary::parse(&text).unwrap();
+        let grid_text = "3 3\n...\n...\n...\n";
+        let grid = Grid::parse(grid_text).unwrap();
+        let config = SearchConfig {
+            progress_interval: 0,
+            symmetry_break_cells: resolve_cell(&grid, 0, 1).zip(resolve_cell(&grid, 1, 0)),
+            ..SearchConfig::default()
+        };
+        assert!(config.symmetry_break_cells.is_some());
+        let solve = |text: &str| {
+            let grid = Grid::parse(text).unwrap();
+            let result = solve_grid(&grid, &dict, &config, 0, None);
+            let fills: Vec<_> = result.solutions.into_iter().map(|s| s.grid_text).collect();
+            (fills, result.stats.nodes)
+        };
+        let (mut expected, _) = solve(grid_text);
+        for max_partitions in [2, 5, 1000] {
+            let specs = generate_partitions(grid_text, &dict, &config, 0, max_partitions, None);
+            assert!(specs.len() > 1 && specs.len() <= max_partitions);
+            let mut found = Vec::new();
+            for spec in &specs {
+                let (fills, nodes) = solve(&spec.grid_text);
+                assert!(nodes > 0, "dead on arrival: {}", spec.seed_desc);
+                found.extend(fills);
+            }
+            expected.sort();
+            found.sort();
+            assert_eq!(found, expected);
+        }
     }
 }

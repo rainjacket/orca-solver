@@ -1,5 +1,8 @@
 //! Branching search with explicit stack and mid-search splitting.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use crate::constraint::ConstraintGraph;
 use orca_core::dict::Dictionary;
 use orca_core::grid::{set_letter_in_grid_text, Grid};
@@ -37,6 +40,19 @@ pub struct SearchConfig {
     /// Split after this many search nodes (0 = disabled). A deterministic
     /// alternative to `split_timeout_secs`, used by tests.
     pub split_after_nodes: u64,
+    /// Maximum crossings to evaluate when choosing where to branch (0 = no limit).
+    pub crossing_scan_limit: usize,
+    /// Set from another thread to stop the search at the next node. The result is
+    /// then reported as not exhausted.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl SearchConfig {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for SearchConfig {
@@ -47,6 +63,8 @@ impl Default for SearchConfig {
             symmetry_break_cells: None,
             split_timeout_secs: 0,
             split_after_nodes: 0,
+            crossing_scan_limit: 15,
+            cancel: None,
         }
     }
 }
@@ -142,14 +160,24 @@ fn validate_fill<'a>(
     Some(assignments)
 }
 
-/// Format a solution as (grid_text, word_list) from an assignment vector.
-fn format_solution(grid: &Grid, assignments: &[Option<&str>]) -> (String, Vec<String>) {
-    let grid_text = grid.format_filled(assignments);
-    let words = assignments
-        .iter()
-        .filter_map(|a| a.map(|s| s.to_string()))
-        .collect();
-    (grid_text, words)
+/// One complete fill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Solution {
+    /// The filled grid, one line per row.
+    pub grid_text: String,
+    /// The entries in slot order.
+    pub words: Vec<String>,
+}
+
+fn format_solution(grid: &Grid, assignments: &[Option<&str>]) -> Solution {
+    Solution {
+        grid_text: grid.format_filled(assignments),
+        words: assignments
+            .iter()
+            .flatten()
+            .map(|s| s.to_string())
+            .collect(),
+    }
 }
 
 /// Check whether all constrained non-check-only slots have a single candidate.
@@ -175,7 +203,7 @@ pub enum PrepareOutcome {
     /// Normal case: search tree has a real choice point to split on.
     Ready(PreparedSearch),
     /// The grid was solved trivially (all slots had exactly 1 candidate after propagation).
-    TrivialSolution(Vec<(String, Vec<String>)>),
+    TrivialSolution(Solution),
     /// No solutions exist (contradiction during initial propagation).
     NoSolutions,
 }
@@ -190,8 +218,7 @@ pub struct SubPartition {
 
 /// Result of executing a single partition.
 pub struct PartitionResult {
-    /// Filled grids as (grid_text, word_list) pairs.
-    pub solutions: Vec<(String, Vec<String>)>,
+    pub solutions: Vec<Solution>,
     pub stats: SolverStats,
     /// Whether this partition's own search ran to completion. Note that
     /// `exhausted: true` with non-empty `sub_partitions` means work remains:
@@ -243,8 +270,7 @@ pub fn prepare_search(
     if all_slots_assigned(&state, grid) {
         match validate_fill(&state, dict, grid, disallow_shared_substring) {
             Some(assignments) => {
-                let (grid_text, words) = format_solution(grid, &assignments);
-                PrepareOutcome::TrivialSolution(vec![(grid_text, words)])
+                PrepareOutcome::TrivialSolution(format_solution(grid, &assignments))
             }
             None => PrepareOutcome::NoSolutions,
         }
@@ -264,6 +290,29 @@ pub fn solve_grid(
     disallow_shared_substring: usize,
     grid_text: Option<&str>,
 ) -> PartitionResult {
+    let mut solutions = Vec::new();
+    let mut result = solve_grid_streaming(
+        grid,
+        dict,
+        config,
+        disallow_shared_substring,
+        grid_text,
+        &mut |solution| solutions.push(solution),
+    );
+    result.solutions = solutions;
+    result
+}
+
+/// Like [`solve_grid`], but passes each solution to `on_solution` as it is found
+/// instead of returning them all in `PartitionResult::solutions`.
+pub fn solve_grid_streaming(
+    grid: &Grid,
+    dict: &Dictionary,
+    config: &SearchConfig,
+    disallow_shared_substring: usize,
+    grid_text: Option<&str>,
+    on_solution: &mut dyn FnMut(Solution),
+) -> PartitionResult {
     let (mut state, graph) = match setup(grid, dict) {
         Some(sg) => sg,
         None => return PartitionResult::empty(),
@@ -276,7 +325,6 @@ pub fn solve_grid(
         }
     }
 
-    let mut solutions = Vec::new();
     state.stats.start();
     let (result, sub_partitions) = search(
         &mut state,
@@ -286,35 +334,31 @@ pub fn solve_grid(
         config,
         disallow_shared_substring,
         &mut |grid, assignments| {
-            solutions.push(format_solution(grid, assignments));
+            on_solution(format_solution(grid, assignments));
         },
         grid_text,
     );
 
     PartitionResult {
-        solutions,
+        solutions: Vec::new(),
         stats: state.stats,
         exhausted: result,
         sub_partitions,
     }
 }
 
-/// Maximum crossings to evaluate before committing to the best found so far.
-/// Used by both per-node branching (`select_branch`) and partition
-/// splitting (via `find_best_crossing`). Crossings are pre-sorted by cell
-/// scan-tier then static length-sum (descending) in `ConstraintGraph::from_grid()`,
-/// so the bounded scan evaluates lower tiers, and longer slots within a tier, first.
-const CROSSING_SCAN_LIMIT: usize = 15;
-
 /// Shared crossing evaluation used by both partition splitting and per-node
-/// branching. Scans up to `CROSSING_SCAN_LIMIT` valid crossings (in the
-/// pre-sorted tier/length-sum order) and picks the one minimizing Σ_l count_a[l] * count_b[l],
-/// tie-broken by viable_count.
+/// branching. Scans up to `scan_limit` valid crossings (0 = all) and picks the one
+/// minimizing Σ_l count_a[l] * count_b[l], tie-broken by viable_count. Crossings are
+/// pre-sorted by cell scan-tier then static length-sum (descending) in
+/// `ConstraintGraph::from_grid()`, so a bounded scan evaluates lower tiers, and
+/// longer slots within a tier, first.
 fn find_best_crossing(
     state: &SolverState,
     graph: &ConstraintGraph,
     dict: &Dictionary,
     grid: &Grid,
+    scan_limit: usize,
 ) -> Option<BranchPoint> {
     let mut best_score = (u64::MAX, u64::MAX);
     let mut best_choice: Option<BranchPoint> = None;
@@ -404,7 +448,7 @@ fn find_best_crossing(
             });
         }
 
-        if evaluated >= CROSSING_SCAN_LIMIT {
+        if scan_limit > 0 && evaluated >= scan_limit {
             break;
         }
     }
@@ -430,7 +474,7 @@ pub(crate) struct BranchPoint {
 
 /// Select a crossing cell for branching.
 ///
-/// Evaluates up to `CROSSING_SCAN_LIMIT` crossings (sorted by length-sum)
+/// Evaluates up to `scan_limit` crossings (sorted by length-sum)
 /// using the sum-of-products heuristic. Falls back to MRV when no crossings
 /// have multiple viable letters.
 pub(crate) fn select_branch(
@@ -438,8 +482,9 @@ pub(crate) fn select_branch(
     graph: &ConstraintGraph,
     dict: &Dictionary,
     grid: &Grid,
+    scan_limit: usize,
 ) -> Option<BranchPoint> {
-    find_best_crossing(state, graph, dict, grid)
+    find_best_crossing(state, graph, dict, grid, scan_limit)
         .or_else(|| select_branch_fallback(state, dict, grid))
 }
 
@@ -569,6 +614,9 @@ where
     // Outer loop: at each iteration we've arrived at a new node to explore
     // (either the root, or we just descended after a successful propagation).
     'descend: loop {
+        if config.cancelled() {
+            return (false, sub_partitions);
+        }
         state.stats.nodes += 1;
 
         // Progress reporting (legacy stderr)
@@ -591,7 +639,7 @@ where
         }
 
         // Select the next cell to branch on
-        let branch = select_branch(state, graph, dict, grid);
+        let branch = select_branch(state, graph, dict, grid, config.crossing_scan_limit);
 
         // A branch point always has 2+ viable letters: select_branch never
         // returns a single-viable cell (propagation resolves those on its own),
@@ -810,7 +858,8 @@ mod tests {
         let result = super::solve_grid(&grid, &dict, &config, 0, None);
         assert!(result.exhausted, "Should exhaust the search space");
         // Every solution should have no duplicate words
-        for (_, words) in &result.solutions {
+        for solution in &result.solutions {
+            let words = &solution.words;
             let unique: HashSet<&str> = words.iter().map(|s| s.as_str()).collect();
             assert_eq!(
                 unique.len(),
