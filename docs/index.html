@@ -2234,7 +2234,7 @@ var animData = { anim15: renderAnimGrid('anim15',
     <strong>What needs to happen.</strong>
     After guessing a letter at a cell, Orca needs to remove every
     dictionary word that's ruled out from all affected slots &mdash; and keep
-    going until stable. This accounts for over 90% of the solver&rsquo;s runtime.
+    going until stable. This accounts for about 80% of the solver&rsquo;s runtime.
 </p>
 
 <p>
@@ -2306,11 +2306,15 @@ var animData = { anim15: renderAnimGrid('anim15',
     Several additional techniques speed up these two steps. Each domain tracks which of its 64-bit chunks still contain candidates.
 </p>
 
+<p>
+    <strong>Compact word lists.</strong> A slot&rsquo;s bitset starts with one bit for every dictionary word of its length. If the first propagation rules out most of those words, Orca switches the slot to a shorter bitset, with bits only for the words still possible. Every later step then has less to scan.
+</p>
+
 <p><strong>1. Discover viable crossing letters in A.</strong></p>
 
 <ul>
 <li>
-    <strong>Small domain carve-out.</strong> With up to 512 candidates, Orca scans A&rsquo;s remaining words, skipping empty chunks, to discover letters at all crossing positions in one pass. Larger domains use bitset support checks, skipping letters previously ruled out.
+    <strong>Small domain carve-out.</strong> When few candidates remain (at most two per 64-bit chunk of the full bitset, on average), Orca scans A&rsquo;s remaining words, skipping empty chunks, to discover letters at all crossing positions in one pass. Fuller domains use bitset support checks, skipping letters previously ruled out.
 </li>
 <li>
     <strong>Remembering supporting words.</strong> For each possible crossing letter, Orca remembers one word that supports it. If that word is still in the domain, the letter is still possible; we can skip the full bitset validation. These witnesses safely survive backtracking because we always check that the word remains present.
@@ -2351,7 +2355,7 @@ var animData = { anim15: renderAnimGrid('anim15',
 <h3>Where time is spent</h3>
 
 <p>
-    Where does the solver actually spend its time? The <code>sample</code> utility on macOS shows that almost all time is spent in propagation:
+    Where does the solver actually spend its time? The <code>sample</code> utility on macOS shows that most of the time is spent in propagation:
 </p>
 
 <table class="data">
@@ -2364,33 +2368,28 @@ var animData = { anim15: renderAnimGrid('anim15',
     </thead>
     <tbody>
         <tr>
-            <td><code>propagate_from_slots</code> &mdash; filter build, intersection</td>
-            <td>77.5%</td>
-            <td>76.5%</td>
+            <td>Propagation &mdash; letter discovery, filter build, intersection</td>
+            <td>82.0%</td>
+            <td>78.7%</td>
         </tr>
         <tr>
-            <td><code>_platform_memmove</code> &mdash; filter copy, domain backup</td>
-            <td>14.2%</td>
-            <td>13.1%</td>
+            <td>Saving and restoring domains</td>
+            <td>13.5%</td>
+            <td>9.0%</td>
         </tr>
         <tr>
-            <td><code>compute_letter_counts_at</code> &mdash; crossing selection heuristic</td>
-            <td>5.5%</td>
-            <td>7.7%</td>
+            <td>Letter counts &mdash; crossing selection heuristic</td>
+            <td>4.0%</td>
+            <td>11.2%</td>
         </tr>
         <tr>
-            <td><code>save_domain</code> &mdash; trail bookkeeping</td>
-            <td>1.0%</td>
+            <td>Search control</td>
+            <td>0.5%</td>
             <td>1.1%</td>
-        </tr>
-        <tr>
-            <td>Search control, backtracking, malloc/free</td>
-            <td>1.8%</td>
-            <td>1.6%</td>
         </tr>
     </tbody>
 </table>
-<p class="bench-note">About 90&ndash;92% of wall time is in the propagation loop and its memory copies. The inner loop is just bitwise AND, OR, popcount, and bulk copy &mdash; all of which compile to wide vector instructions.</p>
+<p class="bench-note">Propagation plus saving and restoring domains takes 88&ndash;96% of the time. The inner loop is mostly bitwise AND, OR and popcount, which compile to wide vector instructions.</p>
 
 <!-- ============================================================ -->
 <h2 id="extra">6. Extra Constraints</h2>
@@ -2769,7 +2768,7 @@ var animData = { anim15: renderAnimGrid('anim15',
 
 <p>
     <strong>Fault tolerance</strong>: heartbeats every 10s, 45s timeout reassigns
-    stale partitions. Workers handle SIGTERM gracefully. Coordinator persists job progress to disk regularly for crash recovery.
+    stale partitions. Workers handle SIGTERM gracefully.
 </p>
 
 <h2 id="screenshots">8. Screenshots</h2>
