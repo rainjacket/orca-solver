@@ -10,11 +10,11 @@ optimizations preserve branch selection, search order and exhaustive results.
 For each dequeued source slot, discover the viable letters at its crossing
 positions before restricting neighboring domains:
 
-- **At most 512 candidates:** iterate the remaining word IDs once, accumulating
+- **At most 2 candidates per block of the slot's list:** iterate the remaining word IDs once, accumulating
   letter masks for all crossing positions. The iterator visits indexed nonempty
   64-bit blocks, then enumerates their set bits. This path
   refreshes the stored masks but does not populate witness IDs.
-- **More than 512 candidates:** check only letters in the intersection of the
+- **More than that:** check only letters in the intersection of the
   source position's stored mask and this call's directed-arc mask. For each
   letter, first test whether its cached supporting word is still in the domain.
   If not, scan the domain AND the position/letter index until finding a supporting
@@ -23,7 +23,7 @@ positions before restricting neighboring domains:
 The result is exact on either path. Moving across the cutoff is safe: masks stay
 valid and every reused witness is checked, including after small-domain work.
 The separate standalone letter-discovery and exact SoCDP letter-count functions
-still use a **2,000-candidate cutoff**. Witnesses establish existence, not counts;
+use **4 candidates per block**. Witnesses establish existence, not counts;
 they do not replace the exact counts needed by the branching heuristic.
 
 For the neighbor, select the precomputed sources from the
@@ -31,7 +31,7 @@ For the neighbor, select the precomputed sources from the
 Skip all-26-letter filters and unchanged filters within the same propagation
 call. Otherwise save the domain, apply the intersection and count removed bits
 in one pass. If none were removed, skip the statistics update and enqueueing.
-There is no separate subset precheck. Filter construction has no 512 cutoff.
+There is no separate subset precheck. Filter construction has no such cutoff.
 
 ## Letter-group filter tables
 
@@ -66,7 +66,7 @@ timing and scheduling, without choosing intersection kernels or updating indexes
 
 | Operation | Choice |
 |---|---|
-| Discover crossing letters in source A | At most 512 words: iterate candidates through the nonempty-block index. Otherwise: witnesses and bitset support searches. |
+| Discover crossing letters in source A | At most 2 words per block: iterate candidates through the nonempty-block index. Otherwise: witnesses and bitset support searches. |
 | Apply the filter to neighbor B | Below 25% nonempty blocks: indexed intersection. At or above 25%: dense intersection. |
 
 The 25% switch applies **only to filter application**. Small-domain iteration
@@ -134,4 +134,4 @@ directed arc**, allocated in a reusable vector per solver state, not per snapsho
 These are unconditional production paths: no experimental features, runtime
 policy switches or alternate cache implementations. Tests cover nested restores,
 mask refinement without candidate changes, cloned state, stale witnesses,
-propagation failure and sibling branches, and transitions at 512/513 candidates.
+propagation failure and sibling branches, and transitions across the cutoff.
