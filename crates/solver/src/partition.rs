@@ -14,6 +14,7 @@ use crate::search::{
     prepare_search, select_branch, BranchPoint, PrepareOutcome, PreparedSearch, SearchConfig,
 };
 use crate::state::{PackedDomains, SolverState, Trail};
+use crate::word_lists::WordLists;
 
 /// A cell seeded during partition splitting.
 #[derive(Debug, Clone)]
@@ -129,27 +130,22 @@ pub fn generate_partitions(
         },
     };
 
+    let lists = WordLists::new(&grid, dict);
     let graph = prepared.graph;
     let mut state = prepared.state;
     // Splitting starts here: nothing before this point is ever undone.
     state.trail = Trail::default();
 
     let symmetric = |state: &mut SolverState| match &config.symmetry_break_cells {
-        Some((a, b)) => enforce_cell_symmetry(state, &graph, dict, &grid, a, b),
+        Some((a, b)) => enforce_cell_symmetry(state, &graph, &lists, a, b),
         None => true,
     };
     if !symmetric(&mut state) {
         return single;
     }
     let apply = |state: &mut SolverState, r: &Restriction| {
-        restrict_cell(state, dict, &grid, r)
-            && propagate_from_slots(
-                state,
-                &graph,
-                dict,
-                &grid,
-                &r.affected.map(|(slot, _)| slot),
-            )
+        restrict_cell(state, &lists, r)
+            && propagate_from_slots(state, &graph, &lists, &r.affected.map(|(slot, _)| slot))
             && symmetric(state)
     };
 
@@ -180,7 +176,7 @@ pub fn generate_partitions(
             let viable = apply(&mut state, restriction);
             debug_assert!(viable, "only viable children are queued");
         }
-        let Some(branch) = select_branch(&state, &graph, dict, &grid, config.crossing_scan_limit)
+        let Some(branch) = select_branch(&state, &graph, &lists, &grid, config.crossing_scan_limit)
         else {
             emit_finished(&mut finished, entry);
             continue;
@@ -241,14 +237,9 @@ fn group_letters(mask: u32, max_groups: usize) -> Vec<u32> {
 }
 
 /// Keep only words allowed by `restriction`. Returns false if a slot has none left.
-fn restrict_cell(
-    state: &mut SolverState,
-    dict: &Dictionary,
-    grid: &Grid,
-    restriction: &Restriction,
-) -> bool {
+fn restrict_cell(state: &mut SolverState, lists: &WordLists, restriction: &Restriction) -> bool {
     restriction.affected.iter().all(|&(slot_id, pos)| {
-        let Some(bucket) = dict.bucket(grid.slots[slot_id].len) else {
+        let Some(bucket) = lists.get(slot_id) else {
             return false;
         };
         state.save_domain(slot_id);

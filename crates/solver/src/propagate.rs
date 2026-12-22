@@ -3,11 +3,11 @@
 //! storage owns intersection strategy; snapshots and scheduling stay here.
 
 use crate::constraint::ConstraintGraph;
-use orca_core::dict::Dictionary;
 use orca_core::grid::Grid;
 
 use crate::search::CellSymInfo;
 use crate::state::{SolverState, MAX_SLOT_LEN};
+use crate::word_lists::WordLists;
 
 /// Bitmask with bits 0..25 set — represents "all 26 letters possible".
 const ALL_LETTERS_MASK: u32 = (1 << 26) - 1;
@@ -29,11 +29,10 @@ const PROPAGATION_ITERATION_THRESHOLD: u32 = 512;
 pub fn propagate(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
-    grid: &Grid,
+    lists: &WordLists,
     changed_slot: usize,
 ) -> bool {
-    propagate_from_slots(state, graph, dict, grid, &[changed_slot])
+    propagate_from_slots(state, graph, lists, &[changed_slot])
 }
 
 /// Propagate arc consistency (AC-3) from multiple changed slots.
@@ -43,11 +42,10 @@ pub fn propagate(
 pub fn propagate_from_slots(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
-    grid: &Grid,
+    lists: &WordLists,
     changed_slots: &[usize],
 ) -> bool {
-    let num_slots = grid.slots.len();
+    let num_slots = state.domains.len();
     let num_queue_blocks = num_slots.div_ceil(64);
     let num_crossings = graph.crossings.len();
     let cache_size = num_crossings * 2;
@@ -71,8 +69,7 @@ pub fn propagate_from_slots(
     let result = propagate_inner(
         state,
         graph,
-        dict,
-        grid,
+        lists,
         &mut in_queue,
         &mut last_applied_letters,
     );
@@ -88,8 +85,7 @@ pub fn propagate_from_slots(
 fn propagate_inner(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
-    grid: &Grid,
+    lists: &WordLists,
     in_queue: &mut [u64],
     last_applied_letters: &mut [u32],
 ) -> bool {
@@ -116,8 +112,7 @@ fn propagate_inner(
         let slot_id = best_slot;
         in_queue[slot_id / 64] &= !(1u64 << (slot_id % 64));
 
-        let slot = &grid.slots[slot_id];
-        let bucket = match dict.bucket(slot.len) {
+        let bucket = match lists.get(slot_id) {
             Some(b) => b,
             None => return false,
         };
@@ -130,8 +125,7 @@ fn propagate_inner(
             let (neighbor_id, pos_in_this, pos_in_neighbor) =
                 graph.crossing_info(crossing_idx, is_slot_a);
 
-            let neighbor_slot = &grid.slots[neighbor_id];
-            let neighbor_bucket = match dict.bucket(neighbor_slot.len) {
+            let neighbor_bucket = match lists.get(neighbor_id) {
                 Some(b) => b,
                 None => return false,
             };
@@ -336,7 +330,7 @@ pub fn compute_possible_letters_at(
 pub fn initial_propagate(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
+    lists: &WordLists,
     grid: &Grid,
 ) -> bool {
     // Filter each slot's domain based on its pre-filled pattern
@@ -345,7 +339,7 @@ pub fn initial_propagate(
         if !slot.constrained {
             continue;
         }
-        let bucket = match dict.bucket(slot.len) {
+        let bucket = match lists.get(i) {
             Some(b) => b,
             None => return false,
         };
@@ -368,7 +362,7 @@ pub fn initial_propagate(
     }
 
     // Establish arc consistency across all constrained slots
-    propagate_from_slots(state, graph, dict, grid, &changed_slots)
+    propagate_from_slots(state, graph, lists, &changed_slots)
 }
 
 /// Remove candidates with specific letters at a position from a slot's domain.
@@ -398,17 +392,16 @@ fn remove_letters_from_domain(
 pub fn enforce_cell_symmetry(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
-    grid: &Grid,
+    lists: &WordLists,
     cell_a: &CellSymInfo,
     cell_b: &CellSymInfo,
 ) -> bool {
     loop {
-        let bucket_a = match dict.bucket(grid.slots[cell_a.slot_id].len) {
+        let bucket_a = match lists.get(cell_a.slot_id) {
             Some(b) => b,
             None => return false,
         };
-        let bucket_b = match dict.bucket(grid.slots[cell_b.slot_id].len) {
+        let bucket_b = match lists.get(cell_b.slot_id) {
             Some(b) => b,
             None => return false,
         };
@@ -481,7 +474,7 @@ pub fn enforce_cell_symmetry(
         }
 
         // Propagate from changed slots
-        let prop_result = propagate_from_slots(state, graph, dict, grid, &changed_slots);
+        let prop_result = propagate_from_slots(state, graph, lists, &changed_slots);
         if !prop_result {
             return false;
         }
@@ -502,9 +495,10 @@ mod tests {
         let grid = Grid::parse("1 3\n...\n").unwrap();
         let dict = test_dict();
         let graph = ConstraintGraph::from_grid(&grid);
+        let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
 
-        let result = initial_propagate(&mut state, &graph, &dict, &grid);
+        let result = initial_propagate(&mut state, &graph, &lists, &grid);
         assert!(result);
     }
 
@@ -513,9 +507,10 @@ mod tests {
         let grid = Grid::parse("1 3\nC..\n").unwrap();
         let dict = test_dict();
         let graph = ConstraintGraph::from_grid(&grid);
+        let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
 
-        let result = initial_propagate(&mut state, &graph, &dict, &grid);
+        let result = initial_propagate(&mut state, &graph, &lists, &grid);
         assert!(result);
         // Only words starting with C should remain: CAR, CAT, COT
         assert_eq!(state.domains[0].count(), 3);
@@ -526,6 +521,7 @@ mod tests {
         let grid = Grid::parse("1 3\n...\n").unwrap();
         let dict = test_dict();
         let graph = ConstraintGraph::from_grid(&grid);
+        let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
 
         let slot0_bucket = dict.bucket(3).unwrap();
@@ -537,7 +533,7 @@ mod tests {
         let mut single = orca_core::bitset::BitSet::new(slot0_bucket.words.len());
         single.set(cat_id);
         state.domains[0].intersect(&single);
-        let result = propagate(&mut state, &graph, &dict, &grid, 0);
+        let result = propagate(&mut state, &graph, &lists, 0);
         assert!(result);
         assert_eq!(state.domains[0].count(), 1);
     }
@@ -548,9 +544,10 @@ mod tests {
         let grid = Grid::parse("1 3\nZ..\n").unwrap();
         let dict = test_dict();
         let graph = ConstraintGraph::from_grid(&grid);
+        let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
 
-        let result = initial_propagate(&mut state, &graph, &dict, &grid);
+        let result = initial_propagate(&mut state, &graph, &lists, &grid);
         assert!(!result, "Should detect wipeout: no words start with Z");
     }
 
@@ -561,6 +558,7 @@ mod tests {
         let grid = Grid::parse("1 3\n...\n").unwrap();
         let dict = test_dict();
         let graph = ConstraintGraph::from_grid(&grid);
+        let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
 
         let bucket = dict.bucket(3).unwrap();
@@ -571,7 +569,7 @@ mod tests {
         state.domains[0].intersect(&single);
 
         // propagate_from_slots with slot 0 seeded
-        let result = propagate_from_slots(&mut state, &graph, &dict, &grid, &[0]);
+        let result = propagate_from_slots(&mut state, &graph, &lists, &[0]);
         assert!(result);
         assert_eq!(state.domains[0].count(), 1);
     }
@@ -615,8 +613,9 @@ mod tests {
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = test_dict();
         let graph = ConstraintGraph::from_grid(&grid);
+        let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
-        initial_propagate(&mut state, &graph, &dict, &grid);
+        initial_propagate(&mut state, &graph, &lists, &grid);
 
         let count_before: u32 = state.domains.iter().map(|d| d.count()).sum();
 
@@ -630,7 +629,7 @@ mod tests {
         };
 
         state.push_level();
-        let result = enforce_cell_symmetry(&mut state, &graph, &dict, &grid, &cell_a, &cell_b);
+        let result = enforce_cell_symmetry(&mut state, &graph, &lists, &cell_a, &cell_b);
         assert!(result, "Symmetry enforcement should succeed");
 
         let count_after: u32 = state.domains.iter().map(|d| d.count()).sum();
@@ -690,6 +689,7 @@ mod cached_mask_tests {
 mod persistent_mask_tests {
     use super::*;
     use crate::state::SlotDomain;
+    use orca_core::dict::Dictionary;
 
     fn dictionary() -> Dictionary {
         let text: String = (0..4097)
@@ -779,13 +779,9 @@ mod persistent_mask_tests {
 mod propagation_cache_tests {
     use super::*;
     use crate::state::init_domains;
+    use orca_core::dict::Dictionary;
 
-    fn assert_matches_words(
-        state: &SolverState,
-        graph: &ConstraintGraph,
-        dict: &Dictionary,
-        grid: &Grid,
-    ) {
+    fn assert_matches_words(state: &SolverState, graph: &ConstraintGraph, lists: &WordLists) {
         for &(crossing_idx, side) in graph.neighbors.iter().flatten() {
             let crossing = &graph.crossings[crossing_idx];
             let source = if side {
@@ -794,13 +790,13 @@ mod propagation_cache_tests {
                 crossing.slot_b
             };
             let (neighbor, pos, neighbor_pos) = graph.crossing_info(crossing_idx, side);
-            let bucket = dict.bucket(grid.slots[source].len).unwrap();
+            let bucket = lists.get(source).unwrap();
             let domain = &state.domains[source];
             let letters = domain.candidates().iter_ones().fold(0u32, |mask, word| {
                 mask | 1 << bucket.word_bytes[word * bucket.word_len() + pos]
             });
             assert_eq!(letters & !domain.letter_masks[pos], 0);
-            let other = dict.bucket(grid.slots[neighbor].len).unwrap();
+            let other = lists.get(neighbor).unwrap();
             for word in state.domains[neighbor].candidates().iter_ones() {
                 assert_ne!(
                     letters & (1 << other.word_bytes[word * other.word_len() + neighbor_pos]),
@@ -825,8 +821,9 @@ mod propagation_cache_tests {
         let dict = Dictionary::parse(&text).unwrap();
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let graph = ConstraintGraph::from_grid(&grid);
+        let lists = WordLists::new(&grid, &dict);
         let mut state = SolverState::new(init_domains(&grid, &dict));
-        assert!(initial_propagate(&mut state, &graph, &dict, &grid));
+        assert!(initial_propagate(&mut state, &graph, &lists, &grid));
         let root = state.domains.clone();
         let bucket = dict.bucket(3).unwrap();
         for count in [513, 512, 1, 512, 513] {
@@ -837,8 +834,8 @@ mod propagation_cache_tests {
                 subset.blocks_mut()[word / 64] &= !(1 << (word % 64));
             }
             state.domains[0].intersect(&subset);
-            assert!(propagate(&mut state, &graph, &dict, &grid, 0));
-            assert_matches_words(&state, &graph, &dict, &grid);
+            assert!(propagate(&mut state, &graph, &lists, 0));
+            assert_matches_words(&state, &graph, &lists);
             // Clear all discovery caches in a clone and ensure the exact same fixpoint.
             let mut fresh = state.clone();
             fresh.prop_witnesses.clear();
@@ -846,9 +843,7 @@ mod propagation_cache_tests {
                 domain.letter_masks.fill(ALL_LETTERS_MASK);
             }
             let slots: Vec<_> = (0..grid.slots.len()).collect();
-            assert!(propagate_from_slots(
-                &mut fresh, &graph, &dict, &grid, &slots
-            ));
+            assert!(propagate_from_slots(&mut fresh, &graph, &lists, &slots));
             for (a, b) in state.domains.iter().zip(&fresh.domains) {
                 assert_eq!(a.candidates(), b.candidates());
             }
@@ -856,18 +851,16 @@ mod propagation_cache_tests {
             state.push_level();
             state.save_domain(0);
             state.domains[0].intersect(&orca_core::bitset::BitSet::new(729));
-            assert!(!propagate(&mut state, &graph, &dict, &grid, 0));
+            assert!(!propagate(&mut state, &graph, &lists, 0));
             state.pop_level();
-            assert_matches_words(&state, &graph, &dict, &grid);
+            assert_matches_words(&state, &graph, &lists);
             state.pop_level();
             for (a, b) in state.domains.iter().zip(&root) {
                 assert_eq!(a.candidates(), b.candidates());
                 assert_eq!(a.letter_masks, b.letter_masks);
             }
-            assert!(propagate_from_slots(
-                &mut state, &graph, &dict, &grid, &slots
-            ));
-            assert_matches_words(&state, &graph, &dict, &grid);
+            assert!(propagate_from_slots(&mut state, &graph, &lists, &slots));
+            assert_matches_words(&state, &graph, &lists);
         }
     }
 }
