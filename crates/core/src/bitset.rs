@@ -67,14 +67,6 @@ impl BitSet {
         self.blocks.iter().map(|b| b.count_ones()).sum()
     }
 
-    /// In-place OR with another bitset.
-    pub fn or_with(&mut self, other: &BitSet) {
-        debug_assert_eq!(self.blocks.len(), other.blocks.len());
-        for (a, &b) in self.blocks.iter_mut().zip(other.blocks.iter()) {
-            *a |= b;
-        }
-    }
-
     /// In-place AND with another bitset — the solver's hot path.
     /// Returns `true` if any bit remains set afterwards.
     #[inline]
@@ -113,16 +105,12 @@ impl BitSet {
     }
 
     /// Iterate over indices of set bits.
-    pub fn iter_ones(&self) -> IterOnes<'_> {
-        IterOnes {
-            blocks: &self.blocks,
-            block_idx: 0,
-            current: if self.blocks.is_empty() {
-                0
-            } else {
-                self.blocks[0]
-            },
-        }
+    #[inline]
+    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &block)| bits(block).map(move |bit| i * 64 + bit))
     }
 
     /// Return the index of the first set bit, or None.
@@ -165,33 +153,27 @@ impl PartialEq for BitSet {
 
 impl Eq for BitSet {}
 
-/// Iterator over set bit indices, using trailing_zeros for efficiency.
-pub struct IterOnes<'a> {
-    blocks: &'a [u64],
-    block_idx: usize,
-    current: u64,
-}
-
-impl<'a> Iterator for IterOnes<'a> {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        loop {
-            if self.current != 0 {
-                let tz = self.current.trailing_zeros() as usize;
-                // Clear the lowest set bit
-                self.current &= self.current - 1;
-                return Some(self.block_idx * 64 + tz);
-            }
-            self.block_idx += 1;
-            if self.block_idx >= self.blocks.len() {
-                return None;
-            }
-            self.current = self.blocks[self.block_idx];
+/// Indices of the set bits of `word`, lowest first.
+#[inline]
+pub fn bits(mut word: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if word == 0 {
+            return None;
         }
-    }
+        let bit = word.trailing_zeros() as usize;
+        word &= word - 1;
+        Some(bit)
+    })
 }
+
+/// Indices (A = 0) of the letters in a 26-bit mask, in alphabetical order.
+#[inline]
+pub fn letters(mask: u32) -> impl Iterator<Item = usize> {
+    bits(mask.into())
+}
+
+/// The mask of all 26 letters.
+pub const ALL_LETTERS: u32 = (1 << 26) - 1;
 
 #[cfg(test)]
 mod tests {

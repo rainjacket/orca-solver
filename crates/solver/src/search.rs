@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::constraint::ConstraintGraph;
+use orca_core::bitset::letters;
 use orca_core::dict::Dictionary;
-use orca_core::grid::{set_letter_in_grid_text, Grid};
+use orca_core::grid::{set_letter_in_grid_text, Grid, SlotPos};
 
 use crate::propagate::{
     compute_letter_counts_at, compute_possible_letters_at, enforce_cell_symmetry,
@@ -14,13 +15,6 @@ use crate::propagate::{
 use crate::state::{init_domains, SolverState};
 use crate::stats::SolverStats;
 use crate::word_lists::WordLists;
-
-/// Resolved cell info for symmetry breaking.
-#[derive(Debug, Clone)]
-pub struct CellSymInfo {
-    pub slot_id: usize,
-    pub pos_in_slot: usize,
-}
 
 /// Search configuration for the solver.
 #[derive(Clone, Debug)]
@@ -34,7 +28,7 @@ pub struct SearchConfig {
     /// Sound only when the two cells are a diagonal mirror pair on a grid whose
     /// transpose is fill-equivalent (see `Grid::has_diagonal_symmetry`); with
     /// arbitrary cells this prunes valid solutions.
-    pub symmetry_break_cells: Option<(CellSymInfo, CellSymInfo)>,
+    pub symmetry_break_cells: Option<(SlotPos, SlotPos)>,
     /// Split timeout in seconds (0 = disabled). When exceeded, remaining work
     /// at ALL stack frames is split into sub-partitions.
     pub split_timeout_secs: u64,
@@ -71,21 +65,12 @@ impl Default for SearchConfig {
 }
 
 /// Resolve a (row, col) cell to its first constrained, non-check-only slot.
-pub fn resolve_cell(grid: &Grid, row: usize, col: usize) -> Option<CellSymInfo> {
-    for (slot_idx, slot) in grid.slots.iter().enumerate() {
-        if !slot.constrained || slot.check_only {
-            continue;
-        }
-        for (pos, &(r, c)) in slot.cells.iter().enumerate() {
-            if r == row && c == col {
-                return Some(CellSymInfo {
-                    slot_id: slot_idx,
-                    pos_in_slot: pos,
-                });
-            }
-        }
-    }
-    None
+pub fn resolve_cell(grid: &Grid, row: usize, col: usize) -> Option<SlotPos> {
+    let mut fills = grid.slots.iter().enumerate().filter(|(_, s)| s.is_fill());
+    fills.find_map(|(slot_id, slot)| {
+        let pos = slot.cells.iter().position(|&cell| cell == (row, col))?;
+        Some(SlotPos { slot_id, pos })
+    })
 }
 
 /// Validate a fill: build assignments from singleton domains, check for
@@ -115,8 +100,8 @@ fn validate_fill<'a>(
         }
 
         let word_id = domain.candidates().first_one().unwrap();
-        let bucket = lists.get(slot_idx)?;
-        let word_text = &bucket.words[word_id];
+        let list = lists.get(slot_idx)?;
+        let word_text = &list.words[word_id];
         assignments[slot_idx] = Some(word_text.as_str());
 
         // Compare the words themselves: equal ids in two lists can be different words.
@@ -149,8 +134,8 @@ fn validate_fill<'a>(
     // builds; a failure here means a propagation bug upstream.
     debug_assert!(
         grid.crossings.iter().all(|c| {
-            match (assignments[c.slot_a], assignments[c.slot_b]) {
-                (Some(a), Some(b)) => a.as_bytes()[c.pos_in_a] == b.as_bytes()[c.pos_in_b],
+            match (assignments[c.a.slot_id], assignments[c.b.slot_id]) {
+                (Some(a), Some(b)) => a.as_bytes()[c.a.pos] == b.as_bytes()[c.b.pos],
                 _ => true,
             }
         }),
@@ -185,7 +170,7 @@ fn all_slots_assigned(state: &SolverState, grid: &Grid) -> bool {
     grid.slots
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.constrained && !s.check_only)
+        .filter(|(_, s)| s.is_fill())
         .all(|(i, _)| state.domains[i].count() <= 1)
 }
 
@@ -211,7 +196,7 @@ pub enum PrepareOutcome {
 /// A sub-partition created when a running partition exceeds its split timeout.
 pub struct SubPartition {
     /// Complete grid text with all ancestor letters applied plus the split letter.
-    pub grid_contents: String,
+    pub grid_text: String,
     /// Human-readable description of the sub-partition path.
     pub seed_desc: String,
 }
@@ -232,7 +217,7 @@ impl PartitionResult {
     fn empty() -> Self {
         PartitionResult {
             solutions: Vec::new(),
-            stats: SolverStats::new(),
+            stats: SolverStats::default(),
             exhausted: true,
             sub_partitions: Vec::new(),
         }
@@ -322,7 +307,7 @@ pub fn solve_grid_streaming(
     };
 
     // Apply symmetry constraint after initial propagation
-    if let Some((ref ca, ref cb)) = config.symmetry_break_cells {
+    if let Some((ca, cb)) = config.symmetry_break_cells {
         if !enforce_cell_symmetry(&mut state, &graph, &lists, ca, cb) {
             return PartitionResult::empty();
         }
@@ -370,43 +355,29 @@ fn find_best_crossing(
     let mut evaluated = 0usize;
 
     for crossing in &graph.crossings {
-        let count_a = state.domains[crossing.slot_a].count();
-        let count_b = state.domains[crossing.slot_b].count();
+        let (a, b) = (crossing.a, crossing.b);
+        let (domain_a, domain_b) = (&state.domains[a.slot_id], &state.domains[b.slot_id]);
+        let (count_a, count_b) = (domain_a.count(), domain_b.count());
 
         if count_a <= 1 || count_b <= 1 {
             continue;
         }
-
-        let slot_a = &grid.slots[crossing.slot_a];
-        let slot_b = &grid.slots[crossing.slot_b];
-        if !slot_a.constrained || !slot_b.constrained {
-            continue;
-        }
-        if slot_a.check_only || slot_b.check_only {
+        if !grid.slots[a.slot_id].is_fill() || !grid.slots[b.slot_id].is_fill() {
             continue;
         }
 
         // The masks never omit a viable letter, so at most one shared letter means
         // this cell is already decided and cannot be a branch point.
-        let shared_letters = state.domains[crossing.slot_a].letter_masks[crossing.pos_in_a]
-            & state.domains[crossing.slot_b].letter_masks[crossing.pos_in_b];
+        let shared_letters = domain_a.letter_masks[a.pos] & domain_b.letter_masks[b.pos];
         if shared_letters.count_ones() <= 1 {
             continue;
         }
 
-        let bucket_a = match lists.get(crossing.slot_a) {
-            Some(b) => b,
-            None => continue,
+        let (Some(list_a), Some(list_b)) = (lists.get(a.slot_id), lists.get(b.slot_id)) else {
+            continue;
         };
-        let bucket_b = match lists.get(crossing.slot_b) {
-            Some(b) => b,
-            None => continue,
-        };
-
-        let counts_a =
-            compute_letter_counts_at(&state.domains[crossing.slot_a], bucket_a, crossing.pos_in_a);
-        let counts_b =
-            compute_letter_counts_at(&state.domains[crossing.slot_b], bucket_b, crossing.pos_in_b);
+        let counts_a = compute_letter_counts_at(domain_a, list_a, a.pos);
+        let counts_b = compute_letter_counts_at(domain_b, list_b, b.pos);
 
         // Build viable mask and compute sum of per-letter products.
         // For each viable letter l, count_a[l] * count_b[l] estimates the
@@ -433,23 +404,11 @@ fn find_best_crossing(
         let score = (work_sum, viable_count);
 
         if score < best_score {
-            let (row, col) = slot_a.cells[crossing.pos_in_a];
-            let (primary_slot, primary_pos) = if count_a <= count_b {
-                (crossing.slot_a, crossing.pos_in_a)
-            } else {
-                (crossing.slot_b, crossing.pos_in_b)
-            };
             best_score = score;
             best_choice = Some(BranchPoint {
-                slot_id: primary_slot,
-                pos_in_slot: primary_pos,
+                cell: if count_a <= count_b { a } else { b },
                 viable_mask,
-                row,
-                col,
-                affected: [
-                    (crossing.slot_a, crossing.pos_in_a),
-                    (crossing.slot_b, crossing.pos_in_b),
-                ],
+                affected: [a, b],
             });
         }
 
@@ -461,20 +420,15 @@ fn find_best_crossing(
     best_choice
 }
 
-/// A crossing cell selected for branching.
+/// A cell selected for branching.
 pub(crate) struct BranchPoint {
-    /// Slot to restrict (the one with fewer candidates).
-    pub(crate) slot_id: usize,
-    /// Position within that slot of the branching cell.
-    pub(crate) pos_in_slot: usize,
+    /// The cell, in the slot to restrict (the one with fewer candidates).
+    pub(crate) cell: SlotPos,
     /// Bitmask of viable letters (bit i = letter i is viable, A=0).
     pub(crate) viable_mask: u32,
-    /// Grid row/col of the branching cell.
-    pub(crate) row: usize,
-    pub(crate) col: usize,
-    /// The two slots that cross at this cell: (slot_id, pos_in_slot).
-    /// For the MRV fallback (single-slot), both entries are the same slot.
-    pub(crate) affected: [(usize, usize); 2],
+    /// The cell in both slots that cross there. For the MRV fallback
+    /// (single-slot), both entries are the same.
+    pub(crate) affected: [SlotPos; 2],
 }
 
 /// Select a crossing cell for branching.
@@ -506,11 +460,11 @@ fn select_branch_fallback(
         .slots
         .iter()
         .enumerate()
-        .filter(|(i, s)| s.constrained && !s.check_only && state.domains[*i].count() > 1)
+        .filter(|(i, s)| s.is_fill() && state.domains[*i].count() > 1)
         .min_by_key(|(i, _)| state.domains[*i].count())
         .map(|(i, _)| i)?;
 
-    let bucket = lists.get(slot_id)?;
+    let list = lists.get(slot_id)?;
     let count = state.domains[slot_id].count();
     let slot_len = grid.slots[slot_id].len;
 
@@ -519,16 +473,13 @@ fn select_branch_fallback(
     // words agree at position 0 but differ elsewhere.
     for pos in 0..slot_len {
         let viable_mask =
-            compute_possible_letters_at(state.domains[slot_id].candidates(), count, bucket, pos);
+            compute_possible_letters_at(state.domains[slot_id].candidates(), count, list, pos);
         if viable_mask.count_ones() >= 2 {
-            let (row, col) = grid.slots[slot_id].cells[pos];
+            let cell = SlotPos { slot_id, pos };
             return Some(BranchPoint {
-                slot_id,
-                pos_in_slot: pos,
+                cell,
                 viable_mask,
-                row,
-                col,
-                affected: [(slot_id, pos), (slot_id, pos)],
+                affected: [cell, cell],
             });
         }
     }
@@ -554,7 +505,7 @@ where
     let assignments = match validate_fill(state, lists, grid, disallow_shared_substring) {
         Some(a) => a,
         None => {
-            state.stats.dupes_skipped += 1;
+            state.stats.rejected += 1;
             return false;
         }
     };
@@ -567,9 +518,8 @@ where
 
 /// A frame on the explicit search stack, replacing one level of recursion.
 struct SearchFrame {
-    /// The branch decision at this level.
-    slot_id: usize,
-    pos_in_slot: usize,
+    /// The cell branched on at this level.
+    cell: SlotPos,
     /// Bitmask of remaining letters to try (bit i = letter i not yet tried).
     /// Consumed via trailing_zeros + clear-lowest-bit.
     remaining_letters: u32,
@@ -650,12 +600,12 @@ where
         // returns a single-viable cell (propagation resolves those on its own),
         // so there is no separate forced-move path.
         if let Some(ref b) = branch {
-            if lists.get(b.slot_id).is_none() {
+            if lists.get(b.cell.slot_id).is_none() {
                 state.stats.backtracks += 1;
             } else if post_split {
                 // Post-split: emit sub-partitions instead of descending.
                 let (path_grid, path_desc) = build_path_grid(&stack, grid, grid_text.unwrap());
-                let (br_row, br_col) = grid.slots[b.slot_id].cells[b.pos_in_slot];
+                let (br_row, br_col) = grid.coords(b.cell);
                 emit_sub_partitions(
                     &mut sub_partitions,
                     &path_grid,
@@ -675,8 +625,7 @@ where
                 }
             } else {
                 stack.push(SearchFrame {
-                    slot_id: b.slot_id,
-                    pos_in_slot: b.pos_in_slot,
+                    cell: b.cell,
                     remaining_letters: b.viable_mask,
                     child_trail_active: false,
                     chosen_letter: 0,
@@ -721,27 +670,27 @@ where
                 let letter = frame.remaining_letters.trailing_zeros() as u8;
                 frame.remaining_letters &= frame.remaining_letters - 1;
 
-                let bucket = lists.get(frame.slot_id).unwrap();
+                let list = lists.get(frame.cell.slot_id).unwrap();
 
                 state.push_level();
-                state.save_domain(frame.slot_id);
+                state.save_domain(frame.cell.slot_id);
 
                 // Restrict domain: keep only words with this letter at this position
-                let letter_bits = &bucket.letter_bits[frame.pos_in_slot][letter as usize];
-                state.domains[frame.slot_id].intersect(letter_bits);
+                let letter_bits = &list.letter_bits[frame.cell.pos][letter as usize];
+                state.domains[frame.cell.slot_id].intersect(letter_bits);
 
-                if state.domains[frame.slot_id].is_empty() {
+                if state.domains[frame.cell.slot_id].is_empty() {
                     state.stats.backtracks += 1;
                     state.pop_level();
                     continue;
                 }
 
                 // Propagate from the restricted slot
-                let prop_result = propagate(state, graph, lists, frame.slot_id);
+                let prop_result = propagate(state, graph, lists, frame.cell.slot_id);
 
                 if prop_result {
                     // Symmetry check
-                    if let Some((ref ca, ref cb)) = config.symmetry_break_cells {
+                    if let Some((ca, cb)) = config.symmetry_break_cells {
                         if !enforce_cell_symmetry(state, graph, lists, ca, cb) {
                             state.stats.backtracks += 1;
                             state.pop_level();
@@ -773,7 +722,7 @@ fn build_path_grid(ancestors: &[SearchFrame], grid: &Grid, grid_text: &str) -> (
     let mut path_grid = grid_text.to_string();
     let mut desc_parts = Vec::new();
     for frame in ancestors {
-        let (row, col) = grid.slots[frame.slot_id].cells[frame.pos_in_slot];
+        let (row, col) = grid.coords(frame.cell);
         let letter_char = (b'A' + frame.chosen_letter) as char;
         path_grid = set_letter_in_grid_text(&path_grid, row, col, letter_char);
         desc_parts.push(format!("({},{})={}", row, col, letter_char));
@@ -796,14 +745,11 @@ fn emit_sub_partitions(
     letter_mask: u32,
     tag: &str,
 ) {
-    let mut bits = letter_mask;
-    while bits != 0 {
-        let letter = bits.trailing_zeros() as u8;
-        bits &= bits - 1;
-        let letter_char = (b'A' + letter) as char;
+    for letter in letters(letter_mask) {
+        let letter_char = (b'A' + letter as u8) as char;
         let sub_grid = set_letter_in_grid_text(path_grid, row, col, letter_char);
         out.push(SubPartition {
-            grid_contents: sub_grid,
+            grid_text: sub_grid,
             seed_desc: format!("{}({},{})={} [{}]", path_desc, row, col, letter_char, tag),
         });
     }
@@ -831,7 +777,7 @@ fn split_remaining_work(
         stack[split_idx].remaining_letters = 0;
 
         let (path_grid, path_desc) = build_path_grid(&stack[..split_idx], grid, grid_text);
-        let (row, col) = grid.slots[stack[split_idx].slot_id].cells[stack[split_idx].pos_in_slot];
+        let (row, col) = grid.coords(stack[split_idx].cell);
         emit_sub_partitions(
             &mut sub_partitions,
             &path_grid,
@@ -885,15 +831,13 @@ mod tests {
         // Frame 1: slot 1, pos 1, currently exploring letter D (3), no remaining
         let mut stack = vec![
             SearchFrame {
-                slot_id: 0,
-                pos_in_slot: 0,
+                cell: SlotPos { slot_id: 0, pos: 0 },
                 remaining_letters: 0b110, // bits 1 (B) and 2 (C)
                 child_trail_active: true,
                 chosen_letter: 0, // A
             },
             SearchFrame {
-                slot_id: 1,
-                pos_in_slot: 1,
+                cell: SlotPos { slot_id: 1, pos: 1 },
                 remaining_letters: 0,
                 child_trail_active: true,
                 chosen_letter: 3, // D
@@ -917,7 +861,7 @@ mod tests {
         let (row, col) = grid.slots[0].cells[0];
         for sp in &subs {
             // The grid should have a letter at the split cell
-            let lines: Vec<&str> = sp.grid_contents.lines().collect();
+            let lines: Vec<&str> = sp.grid_text.lines().collect();
             let data_line = lines[1]; // first data line (row 0)
             let chars: Vec<char> = data_line.chars().collect();
             assert!(
@@ -948,15 +892,13 @@ mod tests {
         // Frame 1 has remaining letters
         let mut stack = vec![
             SearchFrame {
-                slot_id: 0,
-                pos_in_slot: 0,
+                cell: SlotPos { slot_id: 0, pos: 0 },
                 remaining_letters: 0,
                 child_trail_active: true,
                 chosen_letter: 4, // E
             },
             SearchFrame {
-                slot_id: 1,
-                pos_in_slot: 0,
+                cell: SlotPos { slot_id: 1, pos: 0 },
                 remaining_letters: 0b1001, // A (0) and D (3)
                 child_trail_active: true,
                 chosen_letter: 5, // F (currently exploring)
@@ -971,7 +913,7 @@ mod tests {
         // Each sub-partition should have ancestor's letter (E) applied
         let (anc_row, anc_col) = grid.slots[0].cells[0];
         for sp in &subs {
-            let lines: Vec<&str> = sp.grid_contents.lines().collect();
+            let lines: Vec<&str> = sp.grid_text.lines().collect();
             let data_line = lines[1 + anc_row];
             let chars: Vec<char> = data_line.chars().collect();
             assert_eq!(
@@ -1002,15 +944,13 @@ mod tests {
         // Frame 0: remaining B,C (2 letters). Frame 1: remaining D,E,F (3 letters).
         let mut stack = vec![
             SearchFrame {
-                slot_id: 0,
-                pos_in_slot: 0,
+                cell: SlotPos { slot_id: 0, pos: 0 },
                 remaining_letters: 0b110, // B (1) and C (2)
                 child_trail_active: true,
                 chosen_letter: 0, // A (currently exploring)
             },
             SearchFrame {
-                slot_id: 1,
-                pos_in_slot: 0,
+                cell: SlotPos { slot_id: 1, pos: 0 },
                 remaining_letters: 0b111000, // D (3), E (4), F (5)
                 child_trail_active: true,
                 chosen_letter: 6, // G (currently exploring)
@@ -1037,7 +977,7 @@ mod tests {
 
         // First 2 subs are from frame 0 (B, C) — split cell is cell0
         for sp in &subs[..2] {
-            let lines: Vec<&str> = sp.grid_contents.lines().collect();
+            let lines: Vec<&str> = sp.grid_text.lines().collect();
             let chars: Vec<char> = lines[1 + cell0_row].chars().collect();
             assert!(
                 chars[cell0_col] == 'B' || chars[cell0_col] == 'C',
@@ -1050,7 +990,7 @@ mod tests {
 
         // Last 3 subs are from frame 1 (D, E, F) — should include ancestor A at cell0
         for sp in &subs[2..] {
-            let lines: Vec<&str> = sp.grid_contents.lines().collect();
+            let lines: Vec<&str> = sp.grid_text.lines().collect();
             let chars0: Vec<char> = lines[1 + cell0_row].chars().collect();
             assert_eq!(
                 chars0[cell0_col], 'A',
@@ -1086,8 +1026,7 @@ mod tests {
         let grid_str = "3 3\n...\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
         let mut stack = vec![SearchFrame {
-            slot_id: 0,
-            pos_in_slot: 0,
+            cell: SlotPos { slot_id: 0, pos: 0 },
             remaining_letters: 0,
             child_trail_active: true,
             chosen_letter: 0,
@@ -1149,7 +1088,7 @@ mod tests {
     #[test]
     fn test_singleton_root_domains_are_propagated() {
         // Regression: a slot whose domain is a singleton from initialization
-        // alone (a length bucket holding one word) must still constrain its
+        // alone (a length list holding one word) must still constrain its
         // crossings. ABC and XXXX disagree at the shared corner cell, so this
         // grid has no valid fill; the bug reported one invalid "solution".
         let dict = Dictionary::parse("ABC;50\nXXXX;50\n").unwrap();

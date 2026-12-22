@@ -1,5 +1,6 @@
 //! Positive-only witnesses; snapshot-backed masks carry negative knowledge.
-use orca_core::{bitset::BitSet, dict::LengthBucket};
+use orca_core::bitset::{letters, BitSet};
+use orca_core::dict::WordList;
 
 const UNKNOWN: u32 = u32::MAX;
 
@@ -21,14 +22,12 @@ impl Witnesses {
     pub(crate) fn letters(
         &mut self,
         domain: &BitSet,
-        bucket: &LengthBucket,
+        list: &WordList,
         pos: usize,
-        mut allowed: u32,
+        allowed: u32,
     ) -> u32 {
         let mut result = 0;
-        while allowed != 0 {
-            let letter = allowed.trailing_zeros() as usize;
-            allowed &= allowed - 1;
+        for letter in letters(allowed) {
             let cached = &mut self.0[letter];
             if *cached != UNKNOWN && domain.test(*cached as usize) {
                 result |= 1 << letter;
@@ -38,7 +37,7 @@ impl Witnesses {
             for (block, (&a, &b)) in domain
                 .blocks()
                 .iter()
-                .zip(bucket.letter_bits[pos][letter].blocks())
+                .zip(list.letter_bits[pos][letter].blocks())
                 .enumerate()
             {
                 let overlap = a & b;
@@ -62,7 +61,7 @@ mod tests {
     #[test]
     fn restored_masks_rediscover_letters_with_stale_witnesses() {
         let dict = Dictionary::parse("AAA;1\nAAB;1\nBAA;1\n").unwrap();
-        let b = dict.bucket(3).unwrap();
+        let b = dict.word_list(3).unwrap();
         let mut w = Witnesses::default();
         let mut d = b.all.clone();
         assert_eq!(w.letters(&d, b, 0, 3), 3);

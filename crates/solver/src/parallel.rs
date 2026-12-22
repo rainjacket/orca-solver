@@ -167,7 +167,7 @@ pub fn solve_parallel_streaming(
     on_solution: &(dyn Fn(Solution) + Sync),
 ) -> ParallelResult {
     let _finish = progress.map(FinishGuard);
-    let mut stats = SolverStats::new();
+    let mut stats = SolverStats::default();
     stats.start();
 
     if let Err(e) = Grid::parse(grid_text) {
@@ -200,7 +200,7 @@ pub fn solve_parallel_streaming(
     // Set when any part of the space is left unexplored: a partition stopped early
     // or was never started, or a solution beyond the cap was discarded.
     let incomplete = AtomicBool::new(false);
-    let merged_stats = Mutex::new(SolverStats::new());
+    let merged_stats = Mutex::new(SolverStats::default());
     let config = SearchConfig {
         progress_interval: 0,
         split_after_nodes: 0,
@@ -259,7 +259,7 @@ pub fn solve_parallel_streaming(
                     .fetch_add(result.stats.nodes, Ordering::Relaxed);
             }
             queue.add(result.sub_partitions.into_iter().map(|sub| PartitionSpec {
-                grid_text: sub.grid_contents,
+                grid_text: sub.grid_text,
                 seed_desc: sub.seed_desc,
                 seed_cells: vec![],
             }));

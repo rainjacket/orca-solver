@@ -2,9 +2,12 @@
 //! Parses `.grid` files and extracts the constraint structure needed by the solver.
 
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+
+use crate::bitset::letters;
 
 /// A cell in the crossword grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +28,16 @@ impl Cell {
     /// Whether this cell participates in slots (non-black).
     pub fn is_open(&self) -> bool {
         !matches!(self, Cell::Black)
+    }
+
+    /// The character shown for this cell. Subsets show as open cells.
+    fn to_char(self) -> char {
+        match self {
+            Cell::Black => '#',
+            Cell::Fill | Cell::Subset(_) => '.',
+            Cell::Wild => '*',
+            Cell::Letter(l) => (b'A' + l) as char,
+        }
     }
 
     /// Whether this cell is constrained (must match a dictionary word).
@@ -81,17 +94,49 @@ pub struct Slot {
     pub pattern: Vec<Option<u32>>,
 }
 
+impl Slot {
+    fn new(grid: &[Vec<Cell>], direction: Direction, cells: &[(usize, usize)]) -> Self {
+        let kinds = || cells.iter().map(|&(r, c)| grid[r][c]);
+        let constrained = kinds().any(|cell| cell.is_constrained());
+        Slot {
+            direction,
+            start: cells[0],
+            len: cells.len(),
+            cells: cells.to_vec(),
+            constrained,
+            check_only: constrained && kinds().any(|cell| cell == Cell::Wild),
+            pattern: kinds()
+                .map(|cell| match cell {
+                    Cell::Letter(l) => Some(1 << l),
+                    Cell::Subset(mask) => Some(mask),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether the search must assign this slot a word.
+    pub fn is_fill(&self) -> bool {
+        self.constrained && !self.check_only
+    }
+}
+
 /// Maximum entry length supported by the solver's position masks.
 /// Grid dimensions may be larger as long as individual entries fit this limit.
 pub const MAX_SLOT_LEN: usize = 32;
 
-/// A crossing between two slots at shared cells.
+/// One cell of a slot, by its position along the slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotPos {
+    pub slot_id: usize,
+    pub pos: usize,
+}
+
+/// A cell shared by two slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Crossing {
-    pub slot_a: usize,
-    pub pos_in_a: usize,
-    pub slot_b: usize,
-    pub pos_in_b: usize,
+    pub a: SlotPos,
+    pub b: SlotPos,
 }
 
 /// Whether a line is a grid comment (before the dimensions line).
@@ -184,6 +229,50 @@ pub fn cell_ranges(line: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// Find the slots in one direction. `outer_len` and `inner_len` are the major and
+/// minor dimensions; `to_rc` maps (outer, inner) to (row, col).
+fn find_slots(
+    cells: &[Vec<Cell>],
+    direction: Direction,
+    outer_len: usize,
+    inner_len: usize,
+    to_rc: fn(usize, usize) -> (usize, usize),
+) -> Vec<Slot> {
+    let mut slots = Vec::new();
+    for outer in 0..outer_len {
+        let line: Vec<_> = (0..inner_len).map(|inner| to_rc(outer, inner)).collect();
+        for run in line.split(|&(r, c)| !cells[r][c].is_open()) {
+            if run.len() >= 3 {
+                slots.push(Slot::new(cells, direction, run));
+            }
+        }
+    }
+    slots
+}
+
+/// Find the cells shared by two slots, in row-major order. Crossings at wild cells
+/// constrain nothing, so they are left out.
+fn find_crossings(cells: &[Vec<Cell>], slots: &[Slot]) -> Vec<Crossing> {
+    let mut by_cell: BTreeMap<(usize, usize), Vec<SlotPos>> = BTreeMap::new();
+    for (slot_id, slot) in slots.iter().enumerate() {
+        for (pos, &cell) in slot.cells.iter().enumerate() {
+            by_cell
+                .entry(cell)
+                .or_default()
+                .push(SlotPos { slot_id, pos });
+        }
+    }
+    let mut crossings = Vec::new();
+    for ((r, c), members) in by_cell {
+        if let [a, b] = members[..] {
+            if cells[r][c] != Cell::Wild {
+                crossings.push(Crossing { a, b });
+            }
+        }
+    }
+    crossings
+}
+
 /// The parsed crossword grid.
 #[derive(Debug, Clone)]
 pub struct Grid {
@@ -253,84 +342,10 @@ impl Grid {
             scan_tier.push(tier_row);
         }
 
-        // Extract slots (across then down)
-        let mut slots = Vec::new();
-
-        /// Scan one direction for slots: `outer_len` and `inner_len` are the
-        /// major/minor dimensions, `to_rc` maps (outer, inner) → (row, col).
-        fn extract_slots(
-            cells: &[Vec<Cell>],
-            dir: Direction,
-            outer_len: usize,
-            inner_len: usize,
-            to_rc: fn(usize, usize) -> (usize, usize),
-            slots: &mut Vec<Slot>,
-        ) {
-            for outer in 0..outer_len {
-                let mut inner = 0;
-                while inner < inner_len {
-                    let (r, c) = to_rc(outer, inner);
-                    if cells[r][c].is_open() {
-                        let start = inner;
-                        while inner < inner_len {
-                            let (r2, c2) = to_rc(outer, inner);
-                            if !cells[r2][c2].is_open() {
-                                break;
-                            }
-                            inner += 1;
-                        }
-                        let len = inner - start;
-                        if len >= 3 {
-                            let slot_cells: Vec<(usize, usize)> =
-                                (start..inner).map(|i| to_rc(outer, i)).collect();
-                            let constrained = slot_cells
-                                .iter()
-                                .any(|&(r, c)| cells[r][c].is_constrained());
-                            let has_wild =
-                                slot_cells.iter().any(|&(r, c)| cells[r][c] == Cell::Wild);
-                            let pattern: Vec<Option<u32>> = slot_cells
-                                .iter()
-                                .map(|&(r, c)| match cells[r][c] {
-                                    Cell::Letter(l) => Some(1u32 << l),
-                                    Cell::Subset(mask) => Some(mask),
-                                    _ => None,
-                                })
-                                .collect();
-                            let (sr, sc) = to_rc(outer, start);
-                            slots.push(Slot {
-                                direction: dir,
-                                start: (sr, sc),
-                                len,
-                                cells: slot_cells,
-                                constrained,
-                                check_only: constrained && has_wild,
-                                pattern,
-                            });
-                        }
-                    } else {
-                        inner += 1;
-                    }
-                }
-            }
-        }
-
-        extract_slots(
-            &cells,
-            Direction::Across,
-            rows,
-            cols,
-            |r, c| (r, c),
-            &mut slots,
-        );
-        extract_slots(
-            &cells,
-            Direction::Down,
-            cols,
-            rows,
-            |c, r| (r, c),
-            &mut slots,
-        );
-
+        let mut slots = find_slots(&cells, Direction::Across, rows, cols, |r, c| (r, c));
+        slots.extend(find_slots(&cells, Direction::Down, cols, rows, |c, r| {
+            (r, c)
+        }));
         if let Some(slot) = slots.iter().find(|slot| slot.len > MAX_SLOT_LEN) {
             bail!(
                 "{} entry at ({}, {}) has length {}; maximum supported entry length is {}",
@@ -341,38 +356,7 @@ impl Grid {
                 MAX_SLOT_LEN
             );
         }
-
-        // Compute crossings: for each cell shared by two slots, record crossing.
-        // Skip crossings at WILD cells (unconstrained).
-        // Use BTreeMap for deterministic crossing order (HashMap iteration is random).
-        let mut cell_to_slot: std::collections::BTreeMap<(usize, usize), Vec<(usize, usize)>> =
-            std::collections::BTreeMap::new();
-        for (slot_idx, slot) in slots.iter().enumerate() {
-            for (pos, &cell_coord) in slot.cells.iter().enumerate() {
-                cell_to_slot
-                    .entry(cell_coord)
-                    .or_default()
-                    .push((slot_idx, pos));
-            }
-        }
-
-        let mut crossings = Vec::new();
-        for (&(r, c), slot_refs) in &cell_to_slot {
-            if slot_refs.len() == 2 {
-                // Skip crossings at WILD cells
-                if cells[r][c] == Cell::Wild {
-                    continue;
-                }
-                let (slot_a, pos_a) = slot_refs[0];
-                let (slot_b, pos_b) = slot_refs[1];
-                crossings.push(Crossing {
-                    slot_a,
-                    pos_in_a: pos_a,
-                    slot_b,
-                    pos_in_b: pos_b,
-                });
-            }
-        }
+        let crossings = find_crossings(&cells, &slots);
 
         Ok(Grid {
             rows,
@@ -384,21 +368,18 @@ impl Grid {
         })
     }
 
+    /// The (row, col) of a slot's cell.
+    pub fn coords(&self, cell: SlotPos) -> (usize, usize) {
+        self.slots[cell.slot_id].cells[cell.pos]
+    }
+
     /// Format the grid with assigned words into a display string.
     pub fn format_filled(&self, assignments: &[Option<&str>]) -> String {
-        let mut display = vec![vec!['#'; self.cols]; self.rows];
-
-        // First, mark all open cells
-        for (r, display_row) in display.iter_mut().enumerate() {
-            for (c, cell) in display_row.iter_mut().enumerate() {
-                match self.cells[r][c] {
-                    Cell::Black => *cell = '#',
-                    Cell::Wild => *cell = '*',
-                    Cell::Fill | Cell::Subset(_) => *cell = '.',
-                    Cell::Letter(l) => *cell = (l + b'A') as char,
-                }
-            }
-        }
+        let mut display: Vec<Vec<char>> = self
+            .cells
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.to_char()).collect())
+            .collect();
 
         // Fill in assigned words
         for (slot_id, slot) in self.slots.iter().enumerate() {
@@ -418,63 +399,26 @@ impl Grid {
             .join("\n")
     }
 
-    /// Check whether the grid has diagonal symmetry: rows == cols and
-    /// for all (r,c), `cell[r][c]` and `cell[c][r]` are compatible across
-    /// the diagonal (same black/open type, and any pre-filled letters match).
+    /// Whether the grid equals its own transpose. Cells must match exactly: mixed
+    /// kinds (e.g. Wild vs Fill, or differing subset masks) change the constraint
+    /// structure, so a transposed fill would not be equivalent and symmetry
+    /// breaking would prune valid solutions.
     pub fn has_diagonal_symmetry(&self) -> bool {
-        if self.rows != self.cols {
-            return false;
-        }
-        for r in 0..self.rows {
-            for c in (r + 1)..self.cols {
-                if !cells_diagonal_compatible(self.cells[r][c], self.cells[c][r]) {
-                    return false;
-                }
-            }
-        }
-        true
+        self.rows == self.cols
+            && (0..self.rows)
+                .all(|r| (r + 1..self.cols).all(|c| self.cells[r][c] == self.cells[c][r]))
     }
 }
 
-/// Two cells are diagonal-symmetry compatible: structurally identical across
-/// the transpose. Mixed kinds (e.g. Wild vs Fill, or differing subset masks)
-/// change the constraint structure, so a transposed fill would not be
-/// equivalent and symmetry breaking would prune valid solutions.
-fn cells_diagonal_compatible(a: Cell, b: Cell) -> bool {
-    match (a, b) {
-        (Cell::Black, Cell::Black) => true,
-        (Cell::Fill, Cell::Fill) => true,
-        (Cell::Wild, Cell::Wild) => true,
-        (Cell::Letter(x), Cell::Letter(y)) => x == y,
-        (Cell::Subset(x), Cell::Subset(y)) => x == y,
-        _ => false,
-    }
+/// Index of the first data line, after any comments and the dimensions line.
+fn find_data_start<'a>(mut lines: impl Iterator<Item = &'a str>) -> usize {
+    let is_dimensions = |line: &str| !line.trim().is_empty() && !is_comment_line(line.trim());
+    lines.position(is_dimensions).map_or(0, |i| i + 1)
 }
 
-/// Skip comment/empty lines and the dimensions line, returning only grid data rows.
+/// The grid data rows of raw grid text.
 pub fn grid_data_lines(text: &str) -> Vec<&str> {
-    let mut lines = text.lines();
-    loop {
-        match lines.next() {
-            Some(l) if is_comment_line(l.trim()) || l.trim().is_empty() => continue,
-            Some(_) => break, // skip dimensions line
-            None => break,
-        }
-    }
-    lines.collect()
-}
-
-/// Find the index of the first data line (after comments and dimension header).
-fn find_data_start(lines: &[String]) -> usize {
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || is_comment_line(trimmed) {
-            continue;
-        }
-        // This is the dimensions line — data starts after it
-        return i + 1;
-    }
-    0
+    text.lines().skip(find_data_start(text.lines())).collect()
 }
 
 /// Replace the cell at logical column `col` in a grid data line with `replacement`.
@@ -505,7 +449,7 @@ pub fn set_letter_in_grid_text(grid_text: &str, row: usize, col: usize, letter: 
 /// Handles variable-width cell tokens (bracket notation).
 pub fn set_cell_in_grid_text(grid_text: &str, row: usize, col: usize, token: &str) -> String {
     let mut lines: Vec<String> = grid_text.lines().map(|l| l.to_string()).collect();
-    let data_start = find_data_start(&lines);
+    let data_start = find_data_start(grid_text.lines());
 
     let line_idx = data_start + row;
     if line_idx < lines.len() {
@@ -520,19 +464,12 @@ impl fmt::Display for Grid {
         for row in &self.cells {
             for cell in row {
                 match cell {
-                    Cell::Black => write!(f, "#")?,
-                    Cell::Fill => write!(f, ".")?,
-                    Cell::Wild => write!(f, "*")?,
-                    Cell::Letter(l) => write!(f, "{}", (l + b'A') as char)?,
                     Cell::Subset(mask) => {
-                        write!(f, "[")?;
-                        for i in 0..26u8 {
-                            if mask & (1 << i) != 0 {
-                                write!(f, "{}", (i + b'A') as char)?;
-                            }
-                        }
-                        write!(f, "]")?;
+                        let letters: String =
+                            letters(*mask).map(|l| (b'A' + l as u8) as char).collect();
+                        write!(f, "[{letters}]")?;
                     }
+                    _ => write!(f, "{}", cell.to_char())?,
                 }
             }
             writeln!(f)?;
@@ -548,7 +485,7 @@ mod tests {
     /// Fill letters at slot cell positions in raw grid text (test helper).
     fn fill_word_in_grid_text(grid_text: &str, cells: &[(usize, usize)], word: &str) -> String {
         let mut lines: Vec<String> = grid_text.lines().map(|l| l.to_string()).collect();
-        let data_start = find_data_start(&lines);
+        let data_start = find_data_start(grid_text.lines());
 
         let word_bytes = word.as_bytes();
         for (pos, &(row, col)) in cells.iter().enumerate() {
@@ -625,7 +562,7 @@ mod tests {
         assert_eq!(grid.cells[0][4], Cell::Wild);
         // Wild cell crossings should be omitted
         for crossing in &grid.crossings {
-            let (r, c) = grid.slots[crossing.slot_a].cells[crossing.pos_in_a];
+            let (r, c) = grid.coords(crossing.a);
             assert_ne!(grid.cells[r][c], Cell::Wild);
         }
     }

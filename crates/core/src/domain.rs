@@ -1,5 +1,5 @@
 //! Candidate storage. Mutations keep bits, count, and nonempty-block index together.
-use crate::bitset::BitSet;
+use crate::bitset::{bits, BitSet};
 
 /// A word domain with an exact index of its nonzero 64-bit blocks.
 /// Cloning restores all derived metadata together with the candidate bits.
@@ -61,15 +61,7 @@ impl CandidateSet {
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.active.iter().flat_map(|&i| {
             let i = i as usize;
-            let mut bits = self.bits.blocks()[i];
-            std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let word = i * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some(word)
-            })
+            bits(self.bits.blocks()[i]).map(move |bit| i * 64 + bit)
         })
     }
     /// Push the nonempty blocks onto `stack`.
@@ -314,7 +306,7 @@ mod tests {
             })
             .collect();
         let dict = crate::dict::Dictionary::parse(&text).unwrap();
-        let b = dict.bucket(3).unwrap();
+        let b = dict.word_list(3).unwrap();
         let mut random = 123u32;
         for stride in [1, 2, 64, 256, 1000] {
             for case in 0..200 {

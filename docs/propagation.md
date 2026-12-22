@@ -45,7 +45,7 @@ specialized for one through six sources. Zero and singleton masks bypass the tab
 The five non-singleton groups have 6, 5, 6, 5 and 3 letters, requiring
 64 + 32 + 64 + 32 + 8 = **200 subset rows**, including empty subsets.
 Each position's flat table is initialized lazily through `OnceLock` and shared
-across bucket clones and concurrent searches through `Arc`. Tables are immutable
+across word-list clones and concurrent searches through `Arc`. Tables are immutable
 and are not copied into search states or backtracking snapshots.
 
 Payload per initialized position is `200 * ceil(word_count / 64) * 8` bytes,

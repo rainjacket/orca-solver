@@ -1,10 +1,10 @@
 //! Dictionary loading and indexing. Words are grouped by length into
-//! [`LengthBucket`]s with precomputed `letter_bits[position][letter]` bitset
+//! [`WordList`]s with precomputed `letter_bits[position][letter]` bitset
 //! indexes for O(1) candidate filtering during constraint propagation.
 
 use crate::bitset::BitSet;
 use anyhow::{bail, Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -56,7 +56,7 @@ const UNION_LAYOUT: UnionLayout = union_layout();
 
 /// All words of a given length, with precomputed bitset indexes for fast filtering.
 #[derive(Debug, Clone)]
-pub struct LengthBucket {
+pub struct WordList {
     /// Immutable letter-group union tables, allocated only at positions used by filtering.
     /// Clones and concurrent searches share each position's one-time initialization.
     unions: Arc<[OnceLock<Box<[u64]>>]>,
@@ -72,7 +72,7 @@ pub struct LengthBucket {
     pub word_bytes: Vec<u8>,
 }
 
-impl LengthBucket {
+impl WordList {
     /// Index `words`, all of length `len`. Word ids follow their order.
     fn new(len: usize, words: Vec<String>) -> Self {
         let num_words = words.len();
@@ -87,7 +87,7 @@ impl LengthBucket {
                 word_bytes.push(letter);
             }
         }
-        LengthBucket {
+        WordList {
             unions: (0..len).map(|_| OnceLock::new()).collect(),
             words,
             letter_bits,
@@ -96,13 +96,13 @@ impl LengthBucket {
         }
     }
 
-    /// A bucket of only the given words, in the same order but with new ids.
+    /// A list of only the given words, in the same order but with new ids.
     pub fn subset(&self, word_ids: &BitSet) -> Self {
         let words = word_ids.iter_ones().map(|id| self.words[id].clone());
-        LengthBucket::new(self.word_len(), words.collect())
+        WordList::new(self.word_len(), words.collect())
     }
 
-    /// Word length for this bucket.
+    /// Word length for this list.
     pub fn word_len(&self) -> usize {
         self.letter_bits.len()
     }
@@ -234,51 +234,78 @@ impl LengthBucket {
     /// Single-bit mask = exact letter. Multi-bit mask = subset (OR of matching letter bitsets).
     /// Returns None if no candidates match (empty intersection).
     pub fn candidates(&self, pattern: &[Option<u32>]) -> Option<BitSet> {
-        debug_assert_eq!(pattern.len(), self.letter_bits.len());
+        debug_assert_eq!(pattern.len(), self.word_len());
         let mut result = self.all.clone();
-        for (pos, &mask_opt) in pattern.iter().enumerate() {
-            if let Some(mask) = mask_opt {
-                if mask.count_ones() == 1 {
-                    // Single letter — fast path
-                    let letter = mask.trailing_zeros() as usize;
-                    if !result.and_with(&self.letter_bits[pos][letter]) {
-                        return None;
-                    }
-                } else {
-                    // Subset: OR together bitsets for each allowed letter
-                    let num_words = self.all.num_bits();
-                    let mut union = BitSet::new(num_words);
-                    for letter in 0..26usize {
-                        if mask & (1u32 << letter) != 0 {
-                            union.or_with(&self.letter_bits[pos][letter]);
-                        }
-                    }
-                    if !result.and_with(&union) {
-                        return None;
-                    }
-                }
+        let mut union = BitSet::new(self.all.num_bits());
+        for (pos, mask) in pattern.iter().enumerate() {
+            let Some(mask) = *mask else { continue };
+            self.letter_union(pos, mask, union.blocks_mut());
+            if !result.and_with(&union) {
+                return None;
             }
         }
         Some(result)
     }
 }
 
+/// Why a dictionary line gives no word.
+enum LineIssue {
+    /// The line isn't `WORD;SCORE`. The dictionary can't be loaded.
+    Malformed(String),
+    /// The word can't be used as an entry. Loading skips it.
+    Unusable(String),
+}
+
+/// Parse each line of a `.dict` file, leaving out blank lines and `#` comments.
+fn parse_lines(content: &str) -> impl Iterator<Item = std::result::Result<String, LineIssue>> + '_ {
+    let lines = content.lines().map(str::trim).zip(1..);
+    lines
+        .filter(|(line, _)| !line.is_empty() && !line.starts_with('#'))
+        .map(|(line, number)| {
+            let Some((word, score)) = line.split_once(';') else {
+                return Err(LineIssue::Malformed(format!(
+                    "Line {number}: expected WORD;SCORE, got {line:?}"
+                )));
+            };
+            if score.trim().parse::<u32>().is_err() {
+                return Err(LineIssue::Malformed(format!(
+                    "Line {number}: invalid score {score:?}"
+                )));
+            }
+            let word = word.trim().to_uppercase();
+            if !word.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Err(LineIssue::Unusable(format!(
+                    "Line {number}: word contains non-letter characters: {word:?}"
+                )));
+            }
+            if word.len() < 3 {
+                return Err(LineIssue::Unusable(format!(
+                    "Line {number}: word shorter than 3 letters (will be skipped): {word:?}"
+                )));
+            }
+            Ok(word)
+        })
+}
+
+fn read(path: &Path) -> Result<String> {
+    fs::read_to_string(path)
+        .with_context(|| format!("Failed to read dictionary file: {}", path.display()))
+}
+
 /// The complete dictionary, organized by word length.
 #[derive(Debug, Clone)]
 pub struct Dictionary {
-    /// Buckets indexed by word length. `buckets[len]` is `Some(bucket)` if
+    /// Word lists indexed by word length. `lists[len]` is `Some(list)` if
     /// the dictionary has words of that length, `None` otherwise.
     /// Uses Vec for O(1) lookup (word lengths are small integers, typically 3-21).
-    buckets: Vec<Option<LengthBucket>>,
+    lists: Vec<Option<WordList>>,
 }
 
 impl Dictionary {
     /// Load a dictionary from a `.dict` file (format: `WORD;SCORE\n`).
     /// Words are uppercased, deduplicated, and grouped by length.
     pub fn load(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read dictionary file: {}", path.display()))?;
-        Self::parse(&content)
+        Self::parse(&read(path)?)
     }
 
     /// Parse dictionary content from a string.
@@ -287,132 +314,59 @@ impl Dictionary {
     /// uppercased; entries containing non-letters or shorter than 3 letters
     /// are silently skipped. A missing or malformed score is an error.
     pub fn parse(content: &str) -> Result<Self> {
-        // First pass: collect unique words (scores parsed for format validation only)
-        let mut words: HashSet<String> = HashSet::new();
-
-        for (line_num, line) in content.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        let mut words = BTreeSet::new();
+        for line in parse_lines(content) {
+            match line {
+                Ok(word) => _ = words.insert(word),
+                Err(LineIssue::Unusable(_)) => {}
+                Err(LineIssue::Malformed(message)) => bail!(message),
             }
-
-            let word_str = match line.split_once(';') {
-                Some((w, s)) => {
-                    // Validate score format
-                    s.trim().parse::<u32>().with_context(|| {
-                        format!("Invalid score on line {}: {:?}", line_num + 1, s)
-                    })?;
-                    w.trim()
-                }
-                None => bail!(
-                    "Invalid dictionary line {} (expected WORD;SCORE): {:?}",
-                    line_num + 1,
-                    line
-                ),
-            };
-
-            let word = word_str.to_uppercase();
-
-            // Validate: only A-Z
-            if !word.bytes().all(|b| b.is_ascii_uppercase()) {
-                continue; // Skip words with non-letter characters (digits, hyphens, etc.)
-            }
-
-            // Skip words shorter than 3 letters (not valid crossword entries)
-            if word.len() < 3 {
-                continue;
-            }
-
-            words.insert(word);
         }
 
-        // Group by length
-        let mut by_length: HashMap<usize, Vec<String>> = HashMap::new();
+        // Words arrive in alphabetical order, so each list is sorted too.
+        let mut by_length: Vec<Vec<String>> = Vec::new();
         for word in words {
-            let len = word.len();
-            by_length.entry(len).or_default().push(word);
+            if by_length.len() <= word.len() {
+                by_length.resize_with(word.len() + 1, Vec::new);
+            }
+            by_length[word.len()].push(word);
         }
-
-        // Sort each length group alphabetically (deterministic, no score bias)
-        for entries in by_length.values_mut() {
-            entries.sort();
-        }
-
-        // Build buckets (Vec indexed by word length)
-        let max_len = by_length.keys().copied().max().unwrap_or(0);
-        let mut buckets: Vec<Option<LengthBucket>> = (0..=max_len).map(|_| None).collect();
-        for (len, words) in by_length {
-            buckets[len] = Some(LengthBucket::new(len, words));
-        }
-
-        Ok(Dictionary { buckets })
+        let list = |(len, words): (usize, Vec<String>)| {
+            (!words.is_empty()).then(|| WordList::new(len, words))
+        };
+        Ok(Dictionary {
+            lists: by_length.into_iter().enumerate().map(list).collect(),
+        })
     }
 
-    /// Get the bucket for a given word length, if any.
+    /// Get the list for a given word length, if any.
     #[inline]
-    pub fn bucket(&self, len: usize) -> Option<&LengthBucket> {
-        self.buckets.get(len)?.as_ref()
+    pub fn word_list(&self, len: usize) -> Option<&WordList> {
+        self.lists.get(len)?.as_ref()
     }
 
     /// Get all available word lengths.
     pub fn lengths(&self) -> Vec<usize> {
-        self.buckets
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| if b.is_some() { Some(i) } else { None })
-            .collect()
+        let has_words = |&len: &usize| self.lists[len].is_some();
+        (0..self.lists.len()).filter(has_words).collect()
     }
 
     /// Total number of unique words in the dictionary.
     pub fn total_words(&self) -> usize {
-        self.buckets
+        self.lists
             .iter()
-            .filter_map(|b| b.as_ref())
-            .map(|b| b.words.len())
+            .flatten()
+            .map(|list| list.words.len())
             .sum()
     }
 
-    /// Validate dictionary format, returning a list of issues.
+    /// Validate dictionary format, returning one issue per problem line.
     pub fn validate(path: &Path) -> Result<Vec<String>> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read dictionary file: {}", path.display()))?;
-        let mut issues = Vec::new();
-
-        for (line_num, line) in content.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            match line.split_once(';') {
-                Some((word, score)) => {
-                    if score.trim().parse::<u32>().is_err() {
-                        issues.push(format!("Line {}: invalid score {:?}", line_num + 1, score));
-                    }
-                    let word = word.trim().to_uppercase();
-                    if !word.bytes().all(|b| b.is_ascii_uppercase()) {
-                        issues.push(format!(
-                            "Line {}: word contains non-letter characters: {:?}",
-                            line_num + 1,
-                            word
-                        ));
-                    } else if word.len() < 3 {
-                        issues.push(format!(
-                            "Line {}: word shorter than 3 letters (will be skipped): {:?}",
-                            line_num + 1,
-                            word
-                        ));
-                    }
-                }
-                None => {
-                    issues.push(format!(
-                        "Line {}: missing semicolon separator",
-                        line_num + 1
-                    ));
-                }
-            }
-        }
-
-        Ok(issues)
+        let issue = |line: std::result::Result<String, LineIssue>| match line {
+            Ok(_) => None,
+            Err(LineIssue::Malformed(message) | LineIssue::Unusable(message)) => Some(message),
+        };
+        Ok(parse_lines(&read(path)?).filter_map(issue).collect())
     }
 }
 
@@ -427,7 +381,7 @@ mod tests {
     #[test]
     fn subset_reindexes_the_kept_words() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        let full = dict.bucket(3).unwrap(); // ARC CAR CAT DOG RAT TAR
+        let full = dict.word_list(3).unwrap(); // ARC CAR CAT DOG RAT TAR
         let subset = full.subset(&full.letter_bits[1][0]); // second letter A
         assert_eq!(subset.words, ["CAR", "CAT", "RAT", "TAR"]);
         assert_eq!(subset.all.count_ones(), 4);
@@ -441,18 +395,18 @@ mod tests {
     #[test]
     fn test_load_basic() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        assert!(dict.bucket(3).is_some());
-        assert!(dict.bucket(4).is_some());
-        assert!(dict.bucket(5).is_some());
-        assert!(dict.bucket(2).is_none());
+        assert!(dict.word_list(3).is_some());
+        assert!(dict.word_list(4).is_some());
+        assert!(dict.word_list(5).is_some());
+        assert!(dict.word_list(2).is_none());
     }
 
     #[test]
     fn test_word_count() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        assert_eq!(dict.bucket(3).unwrap().words.len(), 6); // CAT, DOG, CAR, RAT, TAR, ARC
-        assert_eq!(dict.bucket(4).unwrap().words.len(), 3); // FISH, DISH, WISH
-        assert_eq!(dict.bucket(5).unwrap().words.len(), 2); // HELLO, WORLD
+        assert_eq!(dict.word_list(3).unwrap().words.len(), 6); // CAT, DOG, CAR, RAT, TAR, ARC
+        assert_eq!(dict.word_list(4).unwrap().words.len(), 3); // FISH, DISH, WISH
+        assert_eq!(dict.word_list(5).unwrap().words.len(), 2); // HELLO, WORLD
     }
 
     /// Helper to create a single-letter mask from a letter byte.
@@ -463,50 +417,50 @@ mod tests {
     #[test]
     fn test_candidates_no_constraint() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         let pattern = vec![None, None, None];
-        let cands = bucket.candidates(&pattern).unwrap();
+        let cands = list.candidates(&pattern).unwrap();
         assert_eq!(cands.count_ones(), 6);
     }
 
     #[test]
     fn test_candidates_first_letter() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         // Words starting with C: CAT, CAR
         let pattern = vec![Some(letter_mask(b'C')), None, None];
-        let cands = bucket.candidates(&pattern).unwrap();
+        let cands = list.candidates(&pattern).unwrap();
         assert_eq!(cands.count_ones(), 2);
     }
 
     #[test]
     fn test_candidates_no_match() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         // No 3-letter word starts with Z
         let pattern = vec![Some(letter_mask(b'Z')), None, None];
-        let result = bucket.candidates(&pattern);
+        let result = list.candidates(&pattern);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_candidates_full_pattern() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         // C_T -> CAT
         let pattern = vec![Some(letter_mask(b'C')), None, Some(letter_mask(b'T'))];
-        let cands = bucket.candidates(&pattern).unwrap();
+        let cands = list.candidates(&pattern).unwrap();
         assert_eq!(cands.count_ones(), 1);
     }
 
     #[test]
     fn test_candidates_subset_mask() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         // First letter C or D: CAT, CAR, DOG
         let mask = letter_mask(b'C') | letter_mask(b'D');
         let pattern = vec![Some(mask), None, None];
-        let cands = bucket.candidates(&pattern).unwrap();
+        let cands = list.candidates(&pattern).unwrap();
         assert_eq!(cands.count_ones(), 3);
     }
 
@@ -514,17 +468,17 @@ mod tests {
     fn test_dedup() {
         let content = "CAT;50\ncat;30\nCat;40\n";
         let dict = Dictionary::parse(content).unwrap();
-        let bucket = dict.bucket(3).unwrap();
-        assert_eq!(bucket.words.len(), 1);
-        assert_eq!(bucket.words[0], "CAT");
+        let list = dict.word_list(3).unwrap();
+        assert_eq!(list.words.len(), 1);
+        assert_eq!(list.words[0], "CAT");
     }
 
     #[test]
     fn test_sorted_alphabetically() {
         let dict = Dictionary::parse(test_dict()).unwrap();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         // Should be sorted alphabetically
-        for window in bucket.words.windows(2) {
+        for window in list.words.windows(2) {
             assert!(
                 window[0] <= window[1],
                 "{} should be before {}",
@@ -538,8 +492,8 @@ mod tests {
     fn test_skips_short_words() {
         let content = "AB;50\nA;30\nCAT;40\n";
         let dict = Dictionary::parse(content).unwrap();
-        assert!(dict.bucket(1).is_none());
-        assert!(dict.bucket(2).is_none());
+        assert!(dict.word_list(1).is_none());
+        assert!(dict.word_list(2).is_none());
         assert_eq!(dict.total_words(), 1);
     }
 
@@ -552,17 +506,17 @@ mod tests {
     #[test]
     fn test_skips_non_alpha_words() {
         let dict = Dictionary::parse("CAT-DOG;50\nGOOD;50\n").unwrap();
-        assert!(dict.bucket(7).is_none(), "CAT-DOG must be skipped");
-        assert_eq!(dict.bucket(4).unwrap().words.len(), 1);
+        assert!(dict.word_list(7).is_none(), "CAT-DOG must be skipped");
+        assert_eq!(dict.word_list(4).unwrap().words.len(), 1);
     }
 
     #[test]
     fn test_word_bytes_layout_matches_words() {
         let dict = Dictionary::parse("CAT;50\nDOG;50\n").unwrap();
-        let bucket = dict.bucket(3).unwrap();
-        for (id, word) in bucket.words.iter().enumerate() {
+        let list = dict.word_list(3).unwrap();
+        for (id, word) in list.words.iter().enumerate() {
             for (pos, ch) in word.bytes().enumerate() {
-                assert_eq!(bucket.word_bytes[id * 3 + pos], ch - b'A');
+                assert_eq!(list.word_bytes[id * 3 + pos], ch - b'A');
             }
         }
     }
@@ -590,7 +544,7 @@ mod union_tests {
     #[test]
     fn grouped_unions_match_letter_indexes() {
         let dict = dictionary();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         let all = (1u32 << 26) - 1;
         let mut masks = vec![0, all];
         for letter in 0..26 {
@@ -612,21 +566,21 @@ mod union_tests {
         }
         for pos in 0..3 {
             for &mask in &masks {
-                let mut expected = vec![0; bucket.all.blocks().len()];
+                let mut expected = vec![0; list.all.blocks().len()];
                 for letter in 0..26 {
                     if mask & (1 << letter) != 0 {
                         for (dst, src) in expected
                             .iter_mut()
-                            .zip(bucket.letter_bits[pos][letter].blocks())
+                            .zip(list.letter_bits[pos][letter].blocks())
                         {
                             *dst |= src;
                         }
                     }
                 }
                 let mut actual = vec![u64::MAX; expected.len()];
-                bucket.letter_union(pos, mask, &mut actual);
+                list.letter_union(pos, mask, &mut actual);
                 assert_eq!(actual, expected, "position {pos}, mask {mask:#x}");
-                let mut bits = bucket.all.clone();
+                let mut bits = list.all.clone();
                 let domain = bits.blocks_mut();
                 for (i, block) in domain.iter_mut().enumerate() {
                     *block &= 0x5555555555555555u64.rotate_left(i as u32);
@@ -635,13 +589,13 @@ mod union_tests {
                 let reference: Vec<u64> =
                     domain.iter().zip(&expected).map(|(d, f)| d & f).collect();
                 let mut domain = crate::domain::CandidateSet::new(bits);
-                let removed = bucket.intersect_letter_union(pos, mask, &mut domain);
+                let removed = list.intersect_letter_union(pos, mask, &mut domain);
                 assert_eq!(domain.bits().blocks(), reference);
                 assert_eq!(
                     removed,
                     before - reference.iter().map(|b| b.count_ones()).sum::<u32>()
                 );
-                assert_eq!(bucket.intersect_letter_union(pos, mask, &mut domain), 0);
+                assert_eq!(list.intersect_letter_union(pos, mask, &mut domain), 0);
             }
         }
     }
@@ -649,23 +603,23 @@ mod union_tests {
     #[test]
     fn union_tables_are_lazy_and_shared_between_clones() {
         let dict = dictionary();
-        let bucket = dict.bucket(3).unwrap();
-        let clone = bucket.clone();
-        let mut out = vec![0; bucket.all.blocks().len()];
-        bucket.letter_union(0, 1, &mut out);
-        assert!(bucket.unions.iter().all(|cell| cell.get().is_none()));
+        let list = dict.word_list(3).unwrap();
+        let clone = list.clone();
+        let mut out = vec![0; list.all.blocks().len()];
+        list.letter_union(0, 1, &mut out);
+        assert!(list.unions.iter().all(|cell| cell.get().is_none()));
         std::thread::scope(|scope| {
-            for b in [bucket, &clone] {
+            for b in [list, &clone] {
                 scope.spawn(move || {
                     let mut out = vec![0; b.all.blocks().len()];
                     b.letter_union(1, 3, &mut out);
                 });
             }
         });
-        assert!(bucket.unions[0].get().is_none());
-        assert!(bucket.unions[2].get().is_none());
+        assert!(list.unions[0].get().is_none());
+        assert!(list.unions[2].get().is_none());
         assert!(std::ptr::eq(
-            bucket.unions[1].get().unwrap().as_ptr(),
+            list.unions[1].get().unwrap().as_ptr(),
             clone.unions[1].get().unwrap().as_ptr()
         ));
     }

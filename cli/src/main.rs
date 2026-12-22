@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use crossterm::{cursor, execute, terminal};
 
 use orca_core::dict::Dictionary;
-use orca_core::grid::Grid;
+use orca_core::grid::{Grid, SlotPos};
 use orca_solver::{
     resolve_cell, solve_grid_streaming, solve_parallel_streaming, ParallelProgress, SearchConfig,
     Solution,
@@ -306,10 +306,7 @@ fn parse_cell_pair(s: &str) -> Result<(usize, usize, usize, usize)> {
     ))
 }
 
-fn parse_symmetry_break(
-    s: &str,
-    grid: &Grid,
-) -> Result<(orca_solver::CellSymInfo, orca_solver::CellSymInfo)> {
+fn parse_symmetry_break(s: &str, grid: &Grid) -> Result<(SlotPos, SlotPos)> {
     let (r1, c1, r2, c2) = parse_cell_pair(s)?;
     let cell_a = resolve_cell(grid, r1, c1)
         .with_context(|| format!("Cell ({},{}) not in any constrained slot", r1, c1))?;
@@ -384,14 +381,14 @@ fn print_fill_header(
             disallow_shared_substring
         );
     }
-    if let Some((ref ca, ref cb)) = config.symmetry_break_cells {
+    if let Some((ca, cb)) = config.symmetry_break_cells {
         eprintln!(
             "Symmetry breaking: cell at slot {}[{}] <= cell at slot {}[{}]",
-            ca.slot_id, ca.pos_in_slot, cb.slot_id, cb.pos_in_slot
+            ca.slot_id, ca.pos, cb.slot_id, cb.pos
         );
     }
     for (i, slot) in grid.slots.iter().enumerate() {
-        if slot.constrained && dict.bucket(slot.len).is_none() {
+        if slot.constrained && dict.word_list(slot.len).is_none() {
             eprintln!(
                 "Warning: no dictionary words of length {} for slot {} ({} at {:?})",
                 slot.len, i, slot.direction, slot.start
@@ -642,14 +639,14 @@ fn cmd_info(grid_path: PathBuf, dict_path: PathBuf) -> Result<()> {
 
     let mut crossings_per_slot = vec![0usize; grid.slots.len()];
     for c in &grid.crossings {
-        crossings_per_slot[c.slot_a] += 1;
-        crossings_per_slot[c.slot_b] += 1;
+        crossings_per_slot[c.a.slot_id] += 1;
+        crossings_per_slot[c.b.slot_id] += 1;
     }
 
     println!("Slots: {}", grid.slots.len());
     for (i, slot) in grid.slots.iter().enumerate() {
         let candidates = dict
-            .bucket(slot.len)
+            .word_list(slot.len)
             .map(|b| b.candidates(&slot.pattern).map_or(0, |c| c.count_ones()))
             .unwrap_or(0);
         let flags = if slot.check_only {
@@ -676,8 +673,8 @@ fn cmd_info(grid_path: PathBuf, dict_path: PathBuf) -> Result<()> {
 
     println!("\nDictionary: {} total words", dict.total_words());
     for len in dict.lengths() {
-        let bucket = dict.bucket(len).unwrap();
-        println!("  Length {}: {} words", len, bucket.words.len());
+        let list = dict.word_list(len).unwrap();
+        println!("  Length {}: {} words", len, list.words.len());
     }
 
     Ok(())

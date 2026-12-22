@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use orca_core::dict::{Dictionary, LengthBucket};
+use orca_core::dict::{Dictionary, WordList};
 use orca_core::grid::Grid;
 
 use crate::state::SolverState;
@@ -18,18 +18,18 @@ use crate::state::SolverState;
 /// lower values cost memory and setup time, higher ones leave speed unused.
 const MIN_SHRINK: usize = 3;
 
-pub(crate) struct WordLists<'d>(Vec<Option<Cow<'d, LengthBucket>>>);
+pub(crate) struct WordLists<'d>(Vec<Option<Cow<'d, WordList>>>);
 
 impl<'d> WordLists<'d> {
     /// Every slot uses the dictionary's list for its length.
     pub(crate) fn new(grid: &Grid, dict: &'d Dictionary) -> Self {
-        let list = |len| dict.bucket(len).map(Cow::Borrowed);
+        let list = |len| dict.word_list(len).map(Cow::Borrowed);
         WordLists(grid.slots.iter().map(|slot| list(slot.len)).collect())
     }
 
     /// The list for a slot, or `None` if no word has its length.
     #[inline]
-    pub(crate) fn get(&self, slot_id: usize) -> Option<&LengthBucket> {
+    pub(crate) fn get(&self, slot_id: usize) -> Option<&WordList> {
         self.0[slot_id].as_deref()
     }
 

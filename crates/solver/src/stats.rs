@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Instant;
 
 /// Performance counters for the solver.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SolverStats {
     pub nodes: u64,
     pub backtracks: u64,
@@ -13,23 +13,11 @@ pub struct SolverStats {
     pub solutions: u64,
     /// Leaf fills rejected by validation: duplicate words, plus shared-substring
     /// violations when `--disallow-shared-substring` is active.
-    pub dupes_skipped: u64,
+    pub rejected: u64,
     pub start_time: Option<Instant>,
 }
 
 impl SolverStats {
-    pub fn new() -> Self {
-        SolverStats {
-            nodes: 0,
-            backtracks: 0,
-            propagations: 0,
-            wipeouts: 0,
-            solutions: 0,
-            dupes_skipped: 0,
-            start_time: None,
-        }
-    }
-
     pub fn start(&mut self) {
         self.start_time = Some(Instant::now());
     }
@@ -48,7 +36,7 @@ impl SolverStats {
         self.propagations += other.propagations;
         self.wipeouts += other.wipeouts;
         self.solutions += other.solutions;
-        self.dupes_skipped += other.dupes_skipped;
+        self.rejected += other.rejected;
     }
 
     pub fn nodes_per_sec(&self) -> f64 {
@@ -61,12 +49,6 @@ impl SolverStats {
     }
 }
 
-impl Default for SolverStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl fmt::Display for SolverStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -76,7 +58,7 @@ impl fmt::Display for SolverStats {
             self.backtracks,
             self.propagations,
             self.wipeouts,
-            self.dupes_skipped,
+            self.rejected,
             self.solutions,
             self.elapsed_secs(),
             self.nodes_per_sec(),
