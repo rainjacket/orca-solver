@@ -46,14 +46,11 @@ test('storage failure does not prevent mark rendering', () => {
   assert.match(b.element('summary').textContent,/1 kept/);
   assert.match(b.element('storage-status').textContent,/Export/);
 });
-test('legacy marks load and writes use compact IDs', () => {
-  const first = 'A'.repeat(10)+'\n';
-  const b=browser({saved:JSON.stringify([[first.repeat(10),'good']])});
+test('saved marks load and new ones are added by solution index', () => {
+  const b=browser({saved:JSON.stringify([[0,'good'],[999,'good']])});
   assert.match(b.element('summary').textContent,/1 kept/);
   b.element('groups').handlers.click({target:{closest:() => ({dataset:{group:'1',mark:'bad'}})}});
-  const saved=JSON.parse(b.stored());
-  assert.equal(saved.version,2);
-  assert.equal(typeof saved.marks[0][0],'number');
+  assert.deepEqual(JSON.parse(b.stored()),[[0,'good'],[1,'bad']]);
 });
 test('import merges portable marks and rejects malformed input', async () => {
   const b=browser();

@@ -12,23 +12,17 @@
     document.getElementById('storage-status').textContent = text;
   }
   try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) {
-      const saved = JSON.parse(raw);
-      const entries = Array.isArray(saved) ? saved : saved.version === 2 ? saved.marks : [];
-      for (const [key, mark] of entries) {
-        const text = Array.isArray(saved) ? key : SOLUTIONS[key];
-        if (solutionIds.has(text) && validMark(mark)) marks.set(text, mark);
-      }
+    for (const [id, mark] of JSON.parse(localStorage.getItem(KEY)) || []) {
+      if (id < SOLUTIONS.length) marks.set(SOLUTIONS[id], mark);
     }
   } catch(e) { showStorageStatus('Saved marks could not be loaded. You can import an exported copy.'); }
 
   function saveMarks() {
     try {
       if (marks.size === 0) localStorage.removeItem(KEY);
-      else localStorage.setItem(KEY, JSON.stringify({
-        version: 2, marks: [...marks].map(([text, mark]) => [solutionIds.get(text), mark])
-      }));
+      else localStorage.setItem(KEY, JSON.stringify(
+        [...marks].map(([text, mark]) => [solutionIds.get(text), mark])
+      ));
       showStorageStatus('');
     } catch(e) {
       showStorageStatus('Marks are kept for this session, but could not be saved. Export them before closing this page.');
