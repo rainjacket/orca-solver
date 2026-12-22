@@ -274,22 +274,22 @@ fn batch_compute_possible_letters(
 /// uses bitset intersection (`count_intersection`) which also returns exact counts.
 #[inline]
 pub fn compute_letter_counts_at(
-    domain: &orca_core::bitset::BitSet,
-    count: u32,
+    domain: &crate::state::SlotDomain,
     bucket: &orca_core::dict::LengthBucket,
     pos: usize,
 ) -> [u32; 26] {
     let mut counts = [0u32; 26];
-    if count <= STANDALONE_ITERATION_THRESHOLD {
+    if domain.count() <= STANDALONE_ITERATION_THRESHOLD {
         let word_len = bucket.word_len();
         let word_bytes = &bucket.word_bytes;
-        for word_id in domain.iter_ones() {
-            let letter = word_bytes[word_id * word_len + pos] as usize;
-            counts[letter] += 1;
-        }
+        // `for_each` walks block by block, without the flattened iterator's
+        // per-item bookkeeping.
+        domain.iter_candidates().for_each(|word_id| {
+            counts[word_bytes[word_id * word_len + pos] as usize] += 1;
+        });
     } else {
-        for letter in 0..26usize {
-            counts[letter] = domain.count_intersection(&bucket.letter_bits[pos][letter]);
+        for (count, letter_bits) in counts.iter_mut().zip(&bucket.letter_bits[pos]) {
+            *count = domain.candidates().count_intersection(letter_bits);
         }
     }
     counts
@@ -599,10 +599,9 @@ mod tests {
     fn test_compute_letter_counts() {
         let dict = test_dict();
         let bucket = dict.bucket(3).unwrap();
-        let domain = bucket.all.clone();
-        let count = domain.count_ones();
+        let domain = crate::state::SlotDomain::new(bucket.all.clone());
 
-        let counts = compute_letter_counts_at(&domain, count, bucket, 0);
+        let counts = compute_letter_counts_at(&domain, bucket, 0);
         // Sum of all counts at position 0 should equal total words
         let total: u32 = counts.iter().sum();
         assert_eq!(total, 16, "Letter counts at pos 0 should sum to word count");

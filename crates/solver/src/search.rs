@@ -337,6 +337,14 @@ fn find_best_crossing(
             continue;
         }
 
+        // The masks never omit a viable letter, so at most one shared letter means
+        // this cell is already decided and cannot be a branch point.
+        let shared_letters = state.domains[crossing.slot_a].letter_masks[crossing.pos_in_a]
+            & state.domains[crossing.slot_b].letter_masks[crossing.pos_in_b];
+        if shared_letters.count_ones() <= 1 {
+            continue;
+        }
+
         let bucket_a = match dict.bucket(slot_a.len) {
             Some(b) => b,
             None => continue,
@@ -346,18 +354,10 @@ fn find_best_crossing(
             None => continue,
         };
 
-        let counts_a = compute_letter_counts_at(
-            state.domains[crossing.slot_a].candidates(),
-            count_a,
-            bucket_a,
-            crossing.pos_in_a,
-        );
-        let counts_b = compute_letter_counts_at(
-            state.domains[crossing.slot_b].candidates(),
-            count_b,
-            bucket_b,
-            crossing.pos_in_b,
-        );
+        let counts_a =
+            compute_letter_counts_at(&state.domains[crossing.slot_a], bucket_a, crossing.pos_in_a);
+        let counts_b =
+            compute_letter_counts_at(&state.domains[crossing.slot_b], bucket_b, crossing.pos_in_b);
 
         // Build viable mask and compute sum of per-letter products.
         // For each viable letter l, count_a[l] * count_b[l] estimates the

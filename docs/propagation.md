@@ -87,7 +87,7 @@ not used; existing per-level snapshot deduplication is unchanged.
 
 | Cache | Meaning | Lifetime and backtracking |
 |---|---|---|
-| Per-domain position mask | Conservative upper bound on viable letters; exact after discovery | Persists across propagation calls; cloned and restored with its domain |
+| Per-domain position mask | Conservative upper bound on viable letters; exact after discovery | Persists across propagation calls; saved and restored with its domain |
 | Per-directed-arc witness IDs | One supporting word per letter, or unknown | Persists across calls and backtracks; validate membership on every reuse |
 | Last applied mask per directed arc | Neighbor has already been filtered by these letters | Resets to all 26 letters every propagation call |
 
@@ -105,9 +105,14 @@ and dictionary; new searches initialize it, while state clones copy it.
 
 `push_level` records a trail boundary; it does not clone all domains. Before the
 first candidate update attempt for a slot at that decision level, `save_domain`
-clones its complete domain (candidate bitset, cached count and letter masks). A no-op
+saves its nonempty candidate blocks, cached count and letter masks. A no-op
 intersection may therefore save a domain too. Later updates of that slot at the
 same level do not add another snapshot. `pop_level` restores all saved domains. Forced moves share their enclosing decision's trail.
+
+Saved blocks go onto one stack shared by all levels, so a snapshot copies only the
+blocks still in use and does not allocate once the stack has grown. Candidates are
+only removed between a save and its restore, so writing the saved blocks back is a
+complete restore. Debug builds assert this.
 
 Refining a letter mask alone requires no new snapshot. If the slot's candidates
 changed at this level, the pre-change snapshot already preserves its parent

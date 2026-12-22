@@ -10,7 +10,7 @@ use orca_core::grid::{set_cell_in_grid_text, set_letter_in_grid_text, Grid};
 
 use crate::propagate::propagate_from_slots;
 use crate::search::{prepare_search, select_branch, PrepareOutcome, PreparedSearch};
-use crate::state::SlotDomain;
+use crate::state::{SlotDomain, Trail};
 
 /// A cell seeded during partition splitting.
 #[derive(Debug, Clone)]
@@ -116,8 +116,7 @@ pub fn generate_partitions(
     let mut root_state = prepared.state;
 
     // Clear trail — not needed for partition splitting
-    root_state.trail.clear();
-    root_state.trail_levels.clear();
+    root_state.trail = Trail::default();
 
     let root_weight = partition_weight(&root_state, &grid);
 

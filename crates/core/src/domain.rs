@@ -7,7 +7,22 @@ use crate::bitset::BitSet;
 pub struct CandidateSet {
     bits: BitSet,
     count: u32,
-    active: Vec<usize>,
+    active: Vec<u32>,
+}
+
+/// Stack of saved nonempty blocks, shared by all snapshots of a search so that
+/// saving a domain does not allocate once the stack has grown.
+#[derive(Debug, Clone, Default)]
+pub struct BlockStack {
+    index: Vec<u32>,
+    words: Vec<u64>,
+}
+
+/// Handle to one `CandidateSet` saved on a `BlockStack`.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    start: usize,
+    count: u32,
 }
 
 impl CandidateSet {
@@ -17,7 +32,7 @@ impl CandidateSet {
             .blocks()
             .iter()
             .enumerate()
-            .filter_map(|(i, &b)| (b != 0).then_some(i))
+            .filter_map(|(i, &b)| (b != 0).then_some(i as u32))
             .collect();
         Self {
             bits,
@@ -36,6 +51,7 @@ impl CandidateSet {
     /// below applies only to filtering, not to this iterator.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.active.iter().flat_map(|&i| {
+            let i = i as usize;
             let mut bits = self.bits.blocks()[i];
             std::iter::from_fn(move || {
                 if bits == 0 {
@@ -46,6 +62,44 @@ impl CandidateSet {
                 Some(word)
             })
         })
+    }
+    /// Push the nonempty blocks onto `stack`.
+    #[inline]
+    pub fn save(&self, stack: &mut BlockStack) -> Snapshot {
+        let blocks = self.bits.blocks();
+        let start = stack.index.len();
+        stack.index.extend_from_slice(&self.active);
+        stack
+            .words
+            .extend(self.active.iter().map(|&i| blocks[i as usize]));
+        Snapshot {
+            start,
+            count: self.count,
+        }
+    }
+    /// Pop the most recent snapshot off `stack` and return to it.
+    ///
+    /// Candidates are only ever removed after a save, so every block that is
+    /// nonempty now was also saved. Writing back the saved blocks is therefore
+    /// a full restore; blocks outside the snapshot are already zero.
+    #[inline]
+    pub fn restore(&mut self, stack: &mut BlockStack, snapshot: Snapshot) {
+        let index = &stack.index[snapshot.start..];
+        let words = &stack.words[snapshot.start..];
+        debug_assert!(
+            self.active.iter().all(|i| index.binary_search(i).is_ok()),
+            "domain gained blocks after it was saved"
+        );
+        let blocks = self.bits.blocks_mut();
+        for (&i, &word) in index.iter().zip(words) {
+            debug_assert_eq!(blocks[i as usize] & !word, 0, "domain gained candidates");
+            blocks[i as usize] = word;
+        }
+        self.active.clear();
+        self.active.extend_from_slice(index);
+        self.count = snapshot.count;
+        stack.index.truncate(snapshot.start);
+        stack.words.truncate(snapshot.start);
     }
     /// Intersect with a single bitset using the same kernel as letter filtering.
     #[inline]
@@ -64,7 +118,7 @@ impl CandidateSet {
             *d &= !w;
         }
         if removed != 0 {
-            self.active.retain(|&i| blocks[i] != 0);
+            self.active.retain(|&i| blocks[i as usize] != 0);
         }
         self.count -= removed;
     }
@@ -100,10 +154,11 @@ impl CandidateSet {
                 *word &= filter;
             }
             if removed != 0 {
-                self.active.retain(|&i| blocks[i] != 0);
+                self.active.retain(|&i| blocks[i as usize] != 0);
             }
         } else {
             self.active.retain(|&i| {
+                let i = i as usize;
                 let filter = union_at::<N>(sources, i);
                 removed += (blocks[i] & !filter).count_ones();
                 blocks[i] &= filter;
@@ -133,7 +188,7 @@ mod tests {
             .blocks()
             .iter()
             .enumerate()
-            .filter_map(|(i, &b)| (b != 0).then_some(i))
+            .filter_map(|(i, &b)| (b != 0).then_some(i as u32))
             .collect();
         assert_eq!(d.active, expected);
         assert_eq!(d.count, d.bits.count_ones());
@@ -177,6 +232,30 @@ mod tests {
                 check(&d);
                 assert_eq!(d.count(), 0);
             }
+        }
+    }
+    #[test]
+    fn nested_snapshots_restore_bits_count_and_index() {
+        for len in [0, 1, 64, 65, 4097] {
+            let mut d = CandidateSet::new(BitSet::new_all_set(len));
+            let mut stack = BlockStack::default();
+            let mut saved = Vec::new();
+            // Dense, sparse, and finally empty.
+            for stride in [2, 3, 64, 1000, usize::MAX] {
+                saved.push((d.bits.clone(), d.save(&mut stack)));
+                let mut filter = BitSet::new(len);
+                if stride != usize::MAX {
+                    (0..len).step_by(stride).for_each(|i| filter.set(i));
+                }
+                d.intersect(filter.blocks());
+            }
+            assert_eq!(d.count(), 0);
+            while let Some((bits, snapshot)) = saved.pop() {
+                d.restore(&mut stack, snapshot);
+                assert_eq!(d.bits, bits);
+                check(&d);
+            }
+            assert!(stack.index.is_empty() && stack.words.is_empty());
         }
     }
     #[test]

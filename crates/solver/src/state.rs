@@ -2,6 +2,7 @@
 
 use orca_core::bitset::BitSet;
 use orca_core::dict::Dictionary;
+use orca_core::domain::{BlockStack, CandidateSet, Snapshot};
 use orca_core::grid::Grid;
 
 use crate::stats::SolverStats;
@@ -11,7 +12,7 @@ pub(crate) use orca_core::grid::MAX_SLOT_LEN;
 /// Domain for a single slot: the set of candidate word_ids that are still valid.
 #[derive(Debug, Clone)]
 pub struct SlotDomain {
-    values: orca_core::domain::CandidateSet,
+    values: CandidateSet,
     /// Conservative viable-letter bounds, restored with the candidate snapshot.
     /// Inline storage avoids an extra allocation per saved domain. Only crossing
     /// positions are read; 32 matches propagation's maximum supported slot length.
@@ -21,7 +22,7 @@ pub struct SlotDomain {
 impl SlotDomain {
     pub fn new(candidates: BitSet) -> Self {
         Self {
-            values: orca_core::domain::CandidateSet::new(candidates),
+            values: CandidateSet::new(candidates),
             letter_masks: [(1 << 26) - 1; MAX_SLOT_LEN],
         }
     }
@@ -69,15 +70,31 @@ pub fn init_domains(grid: &Grid, dict: &Dictionary) -> Vec<SlotDomain> {
         .collect()
 }
 
+/// One slot's domain as it was at the start of a decision level.
+#[derive(Clone)]
+struct SavedDomain {
+    slot_id: usize,
+    candidates: Snapshot,
+    letter_masks: [u32; MAX_SLOT_LEN],
+}
+
+/// Saved domains across all decision levels, most recent last.
+#[derive(Clone, Default)]
+pub(crate) struct Trail {
+    saved: Vec<SavedDomain>,
+    /// Start index in `saved` for each decision level.
+    levels: Vec<usize>,
+    /// Candidate blocks belonging to `saved`.
+    blocks: BlockStack,
+}
+
 /// The complete state of the solver during search.
 #[derive(Clone)]
 pub struct SolverState {
     /// Per-slot candidate domains.
     pub domains: Vec<SlotDomain>,
-    /// Flat trail: saved (slot_id, domain) pairs across all levels.
-    pub(crate) trail: Vec<(usize, SlotDomain)>,
-    /// Start index in `trail` for each decision level.
-    pub(crate) trail_levels: Vec<usize>,
+    /// Saved domains to restore on backtrack.
+    pub(crate) trail: Trail,
     /// Performance counters.
     pub stats: SolverStats,
     // Reusable scratch buffers for propagation (avoid per-node allocation).
@@ -94,8 +111,7 @@ impl SolverState {
     pub fn new(domains: Vec<SlotDomain>) -> Self {
         SolverState {
             domains,
-            trail: Vec::new(),
-            trail_levels: Vec::new(),
+            trail: Trail::default(),
             stats: SolverStats::new(),
             prop_queue_bits: Vec::new(),
             last_applied_letters: Vec::new(),
@@ -106,30 +122,47 @@ impl SolverState {
     /// Save the current domain of a slot (for later restoration on backtrack).
     /// Call this BEFORE modifying the domain during propagation.
     pub fn save_domain(&mut self, slot_id: usize) {
-        if !self.trail_levels.is_empty() {
-            let level_start = *self.trail_levels.last().unwrap();
-            if !self.trail[level_start..]
-                .iter()
-                .any(|(id, _)| *id == slot_id)
-            {
-                self.trail.push((slot_id, self.domains[slot_id].clone()));
-            }
+        let trail = &mut self.trail;
+        let Some(&level_start) = trail.levels.last() else {
+            return;
+        };
+        if trail.saved[level_start..]
+            .iter()
+            .any(|saved| saved.slot_id == slot_id)
+        {
+            return;
         }
+        let domain = &self.domains[slot_id];
+        trail.saved.push(SavedDomain {
+            slot_id,
+            candidates: domain.values.save(&mut trail.blocks),
+            letter_masks: domain.letter_masks,
+        });
     }
 
     /// Push a new decision level onto the trail.
     pub fn push_level(&mut self) {
-        self.trail_levels.push(self.trail.len());
+        self.trail.levels.push(self.trail.saved.len());
     }
 
     /// Undo the most recent decision level: restore saved domains.
     pub fn pop_level(&mut self) {
-        if let Some(level_start) = self.trail_levels.pop() {
-            while self.trail.len() > level_start {
-                let (slot_id, saved) = self.trail.pop().unwrap();
-                self.domains[slot_id] = saved;
-            }
+        let trail = &mut self.trail;
+        let Some(level_start) = trail.levels.pop() else {
+            return;
+        };
+        for saved in trail.saved.drain(level_start..).rev() {
+            let domain = &mut self.domains[saved.slot_id];
+            domain.values.restore(&mut trail.blocks, saved.candidates);
+            domain.letter_masks = saved.letter_masks;
         }
+    }
+}
+
+#[cfg(test)]
+impl Trail {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.saved.is_empty()
     }
 }
 
