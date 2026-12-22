@@ -2,16 +2,13 @@
 //! Discover supported letters, then restrict neighboring word domains. Domain
 //! storage owns intersection strategy; snapshots and scheduling stay here.
 
-use crate::constraint::ConstraintGraph;
-use orca_core::dict::LengthBucket;
-use orca_core::grid::Grid;
+use crate::constraint::{ConstraintGraph, Link};
+use orca_core::bitset::{bits, letters, ALL_LETTERS};
+use orca_core::dict::WordList;
+use orca_core::grid::{Grid, SlotPos};
 
-use crate::search::CellSymInfo;
 use crate::state::{SolverState, MAX_SLOT_LEN};
 use crate::word_lists::WordLists;
-
-/// Bitmask with bits 0..25 set — represents "all 26 letters possible".
-const ALL_LETTERS_MASK: u32 = (1 << 26) - 1;
 
 // Reading candidates one by one costs time per candidate, while bitset checks cost
 // time per 64-word block of the slot's list. Lists vary from one block to hundreds,
@@ -24,10 +21,10 @@ const PROPAGATION_WORDS_PER_BLOCK: usize = 2;
 /// bitset work because they have no witnesses.
 const COUNTING_WORDS_PER_BLOCK: usize = 4;
 
-/// Whether `count` candidates of a slot using `bucket` are few enough to read.
+/// Whether `count` candidates of a slot using `list` are few enough to read.
 #[inline]
-fn few_candidates(count: u32, bucket: &LengthBucket, words_per_block: usize) -> bool {
-    count as usize <= words_per_block * bucket.all.blocks().len()
+fn few_candidates(count: u32, list: &WordList, words_per_block: usize) -> bool {
+    count as usize <= words_per_block * list.all.blocks().len()
 }
 
 /// Propagate arc consistency (AC-3) from one changed slot.
@@ -59,8 +56,7 @@ pub fn propagate_from_slots(
 ) -> bool {
     let num_slots = state.domains.len();
     let num_queue_blocks = num_slots.div_ceil(64);
-    let num_crossings = graph.crossings.len();
-    let cache_size = num_crossings * 2;
+    let cache_size = graph.num_links();
     state
         .prop_witnesses
         .resize_with(cache_size, Default::default);
@@ -75,8 +71,8 @@ pub fn propagate_from_slots(
     for &slot in changed_slots {
         in_queue[slot / 64] |= 1u64 << (slot % 64);
     }
-    last_applied_letters.resize(cache_size, ALL_LETTERS_MASK);
-    last_applied_letters[..cache_size].fill(ALL_LETTERS_MASK);
+    last_applied_letters.resize(cache_size, ALL_LETTERS);
+    last_applied_letters[..cache_size].fill(ALL_LETTERS);
 
     let result = propagate_inner(
         state,
@@ -104,65 +100,58 @@ fn propagate_inner(
     loop {
         // Pop the slot with the smallest domain from the queue.
         // Fused emptiness check + min-domain scan in one pass.
-        let mut best_slot = usize::MAX;
-        let mut best_count = u32::MAX;
-        for (block_idx, mask) in in_queue.iter().enumerate() {
-            let mut m = *mask;
-            while m != 0 {
-                let bit = block_idx * 64 + m.trailing_zeros() as usize;
-                let count = state.domains[bit].count();
-                if count < best_count {
-                    best_count = count;
-                    best_slot = bit;
+        let mut best: Option<(u32, usize)> = None;
+        for (block, &queued) in in_queue.iter().enumerate() {
+            for bit in bits(queued) {
+                let slot_id = block * 64 + bit;
+                let count = state.domains[slot_id].count();
+                if best.is_none_or(|(least, _)| count < least) {
+                    best = Some((count, slot_id));
                 }
-                m &= m - 1; // clear lowest bit
             }
         }
-        if best_slot == usize::MAX {
-            break;
-        }
-        let slot_id = best_slot;
+        let Some((_, slot_id)) = best else {
+            return true;
+        };
         in_queue[slot_id / 64] &= !(1u64 << (slot_id % 64));
 
-        let bucket = match lists.get(slot_id) {
+        let list = match lists.get(slot_id) {
             Some(b) => b,
             None => return false,
         };
 
         let possible_at_pos =
-            discover_crossing_letters(state, graph, bucket, slot_id, last_applied_letters);
+            discover_crossing_letters(state, graph, list, slot_id, last_applied_letters);
 
         // For each crossing neighbor of this slot
-        for &(crossing_idx, is_slot_a) in &graph.neighbors[slot_id] {
-            let (neighbor_id, pos_in_this, pos_in_neighbor) =
-                graph.crossing_info(crossing_idx, is_slot_a);
+        for &Link { id, pos, neighbor } in &graph.links[slot_id] {
+            let neighbor_id = neighbor.slot_id;
 
-            let neighbor_bucket = match lists.get(neighbor_id) {
+            let neighbor_list = match lists.get(neighbor_id) {
                 Some(b) => b,
                 None => return false,
             };
 
-            let possible_letters = possible_at_pos[pos_in_this];
+            let possible_letters = possible_at_pos[pos];
 
             // Fast path: all 26 letters possible → filter is all-ones → intersection is no-op
-            if possible_letters == ALL_LETTERS_MASK {
+            if possible_letters == ALL_LETTERS {
                 continue;
             }
 
             // Cache check: if possible_letters is unchanged since last visit to this arc,
             // the filter is identical and the neighbor's domain (which only shrinks) is
             // still a subset — skip the expensive filter build + intersection.
-            let cache_idx = crossing_idx * 2 + (is_slot_a as usize);
-            if possible_letters == last_applied_letters[cache_idx] {
+            if possible_letters == last_applied_letters[id] {
                 continue;
             }
-            last_applied_letters[cache_idx] = possible_letters;
+            last_applied_letters[id] = possible_letters;
 
             // Snapshot before the fused union/intersection writes the domain.
             state.save_domain(neighbor_id);
             let domain = &mut state.domains[neighbor_id];
             let count_removed =
-                domain.restrict_letters(neighbor_bucket, pos_in_neighbor, possible_letters);
+                domain.restrict_letters(neighbor_list, neighbor.pos, possible_letters);
             if count_removed == 0 {
                 continue;
             }
@@ -178,8 +167,6 @@ fn propagate_inner(
             in_queue[neighbor_id / 64] |= 1u64 << (neighbor_id % 64);
         }
     }
-
-    true
 }
 
 /// Resolve supports using restored negative bounds and revalidated positive hints.
@@ -188,40 +175,37 @@ fn propagate_inner(
 fn discover_crossing_letters(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    bucket: &LengthBucket,
+    list: &WordList,
     slot_id: usize,
     last_applied_letters: &[u32],
 ) -> [u32; MAX_SLOT_LEN] {
     let mut possible_at_pos = state.domains[slot_id].letter_masks;
     let mut positions_needed: u32 = 0;
-    for &(crossing_idx, is_slot_a) in &graph.neighbors[slot_id] {
-        let (_, pos_in_this, _) = graph.crossing_info(crossing_idx, is_slot_a);
-        positions_needed |= 1u32 << pos_in_this;
+    for &Link { id, pos, .. } in &graph.links[slot_id] {
+        positions_needed |= 1u32 << pos;
         // Within this call, domains only shrink: a previously unsupported
         // letter cannot return. The arc masks reset to all letters per call.
-        possible_at_pos[pos_in_this] &= last_applied_letters[crossing_idx * 2 + is_slot_a as usize];
+        possible_at_pos[pos] &= last_applied_letters[id];
     }
 
     let use_witnesses = !few_candidates(
         state.domains[slot_id].count(),
-        bucket,
+        list,
         PROPAGATION_WORDS_PER_BLOCK,
     );
     if use_witnesses {
-        for &(crossing_idx, is_slot_a) in &graph.neighbors[slot_id] {
-            let (_, pos, _) = graph.crossing_info(crossing_idx, is_slot_a);
-            possible_at_pos[pos] = state.prop_witnesses[crossing_idx * 2 + is_slot_a as usize]
-                .letters(
-                    state.domains[slot_id].candidates(),
-                    bucket,
-                    pos,
-                    possible_at_pos[pos],
-                );
+        for &Link { id, pos, .. } in &graph.links[slot_id] {
+            possible_at_pos[pos] = state.prop_witnesses[id].letters(
+                state.domains[slot_id].candidates(),
+                list,
+                pos,
+                possible_at_pos[pos],
+            );
         }
     } else if positions_needed != 0 {
         batch_compute_possible_letters(
             &state.domains[slot_id],
-            bucket,
+            list,
             positions_needed,
             &mut possible_at_pos,
         );
@@ -243,32 +227,26 @@ fn discover_crossing_letters(
 #[inline]
 fn batch_compute_possible_letters(
     domain: &crate::state::SlotDomain,
-    bucket: &LengthBucket,
+    list: &WordList,
     positions_needed: u32,
     out: &mut [u32; MAX_SLOT_LEN],
 ) {
     // Initialize needed positions to 0 for OR accumulation
-    let mut mask = positions_needed;
-    while mask != 0 {
-        let pos = mask.trailing_zeros() as usize;
+    for pos in bits(positions_needed.into()) {
         out[pos] = 0;
-        mask &= mask - 1;
     }
 
     // Single pass: iterate domain once, update all positions per word
-    let word_len = bucket.word_len();
-    let word_bytes = &bucket.word_bytes;
+    let word_len = list.word_len();
+    let word_bytes = &list.word_bytes;
     let mut unsaturated = positions_needed;
     for word_id in domain.iter_candidates() {
         let base = word_id * word_len;
-        let mut mask = unsaturated;
-        while mask != 0 {
-            let pos = mask.trailing_zeros() as usize;
+        for pos in bits(unsaturated.into()) {
             out[pos] |= 1u32 << word_bytes[base + pos];
-            if out[pos] == ALL_LETTERS_MASK {
+            if out[pos] == ALL_LETTERS {
                 unsaturated &= !(1u32 << pos);
             }
-            mask &= mask - 1;
         }
         if unsaturated == 0 {
             break;
@@ -285,20 +263,20 @@ fn batch_compute_possible_letters(
 #[inline]
 pub fn compute_letter_counts_at(
     domain: &crate::state::SlotDomain,
-    bucket: &LengthBucket,
+    list: &WordList,
     pos: usize,
 ) -> [u32; 26] {
     let mut counts = [0u32; 26];
-    if few_candidates(domain.count(), bucket, COUNTING_WORDS_PER_BLOCK) {
-        let word_len = bucket.word_len();
-        let word_bytes = &bucket.word_bytes;
+    if few_candidates(domain.count(), list, COUNTING_WORDS_PER_BLOCK) {
+        let word_len = list.word_len();
+        let word_bytes = &list.word_bytes;
         // `for_each` walks block by block, without the flattened iterator's
         // per-item bookkeeping.
         domain.iter_candidates().for_each(|word_id| {
             counts[word_bytes[word_id * word_len + pos] as usize] += 1;
         });
     } else {
-        for (count, letter_bits) in counts.iter_mut().zip(&bucket.letter_bits[pos]) {
+        for (count, letter_bits) in counts.iter_mut().zip(&list.letter_bits[pos]) {
             *count = domain.candidates().count_intersection(letter_bits);
         }
     }
@@ -316,16 +294,16 @@ pub fn compute_letter_counts_at(
 pub fn compute_possible_letters_at(
     domain: &orca_core::bitset::BitSet,
     count: u32,
-    bucket: &LengthBucket,
+    list: &WordList,
     pos: usize,
 ) -> u32 {
-    if few_candidates(count, bucket, COUNTING_WORDS_PER_BLOCK) {
-        let word_len = bucket.word_len();
-        let word_bytes = &bucket.word_bytes;
+    if few_candidates(count, list, COUNTING_WORDS_PER_BLOCK) {
+        let word_len = list.word_len();
+        let word_bytes = &list.word_bytes;
         let mut letters = 0u32;
         for word_id in domain.iter_ones() {
             letters |= 1u32 << word_bytes[word_id * word_len + pos];
-            if letters == ALL_LETTERS_MASK {
+            if letters == ALL_LETTERS {
                 break;
             }
         }
@@ -333,7 +311,7 @@ pub fn compute_possible_letters_at(
     } else {
         let mut letters = 0u32;
         for letter in 0..26u8 {
-            if domain.has_intersection(&bucket.letter_bits[pos][letter as usize]) {
+            if domain.has_intersection(&list.letter_bits[pos][letter as usize]) {
                 letters |= 1u32 << letter;
             }
         }
@@ -355,12 +333,12 @@ pub fn initial_propagate(
         if !slot.constrained {
             continue;
         }
-        let bucket = match lists.get(i) {
+        let list = match lists.get(i) {
             Some(b) => b,
             None => return false,
         };
 
-        let candidates = match bucket.candidates(&slot.pattern) {
+        let candidates = match list.candidates(&slot.pattern) {
             Some(c) => c,
             None => return false,
         };
@@ -372,7 +350,7 @@ pub fn initial_propagate(
 
         // Seed propagation from every constrained slot, not just pattern-
         // constrained ones: a domain that is narrow from initialization alone
-        // (e.g. a length bucket holding a single word) constrains its crossings
+        // (e.g. a length list holding a single word) constrains its crossings
         // just as much, and nothing later will ever enqueue its arcs.
         changed_slots.push(i);
     }
@@ -387,16 +365,12 @@ fn remove_letters_from_domain(
     state: &mut SolverState,
     slot_id: usize,
     pos: usize,
-    bucket: &LengthBucket,
+    list: &WordList,
     removed: u32,
 ) -> bool {
     state.save_domain(slot_id);
-    let mut letters = removed;
-    while letters != 0 {
-        let letter = letters.trailing_zeros() as usize;
-        letters &= letters - 1;
-        let letter_bits = &bucket.letter_bits[pos][letter];
-        state.domains[slot_id].remove(letter_bits);
+    for letter in letters(removed) {
+        state.domains[slot_id].remove(&list.letter_bits[pos][letter]);
     }
     state.domains[slot_id].count() > 0
 }
@@ -409,15 +383,15 @@ pub fn enforce_cell_symmetry(
     state: &mut SolverState,
     graph: &ConstraintGraph,
     lists: &WordLists,
-    cell_a: &CellSymInfo,
-    cell_b: &CellSymInfo,
+    cell_a: SlotPos,
+    cell_b: SlotPos,
 ) -> bool {
     loop {
-        let bucket_a = match lists.get(cell_a.slot_id) {
+        let list_a = match lists.get(cell_a.slot_id) {
             Some(b) => b,
             None => return false,
         };
-        let bucket_b = match lists.get(cell_b.slot_id) {
+        let list_b = match lists.get(cell_b.slot_id) {
             Some(b) => b,
             None => return false,
         };
@@ -425,14 +399,14 @@ pub fn enforce_cell_symmetry(
         let possible_a = compute_possible_letters_at(
             state.domains[cell_a.slot_id].candidates(),
             state.domains[cell_a.slot_id].count(),
-            bucket_a,
-            cell_a.pos_in_slot,
+            list_a,
+            cell_a.pos,
         );
         let possible_b = compute_possible_letters_at(
             state.domains[cell_b.slot_id].candidates(),
             state.domains[cell_b.slot_id].count(),
-            bucket_b,
-            cell_b.pos_in_slot,
+            list_b,
+            cell_b.pos,
         );
 
         if possible_a == 0 || possible_b == 0 {
@@ -447,11 +421,7 @@ pub fn enforce_cell_symmetry(
         // allowed_a: letters ≤ max_b
         let allowed_a = possible_a & ((1u32 << (max_b + 1)) - 1);
         // allowed_b: letters ≥ min_a
-        let allowed_b = if min_a == 0 {
-            possible_b
-        } else {
-            possible_b & !((1u32 << min_a) - 1)
-        };
+        let allowed_b = possible_b & !((1u32 << min_a) - 1);
 
         let removed_a = possible_a & !allowed_a;
         let removed_b = possible_b & !allowed_b;
@@ -463,25 +433,13 @@ pub fn enforce_cell_symmetry(
         let mut changed_slots = Vec::new();
 
         if removed_a != 0 {
-            if !remove_letters_from_domain(
-                state,
-                cell_a.slot_id,
-                cell_a.pos_in_slot,
-                bucket_a,
-                removed_a,
-            ) {
+            if !remove_letters_from_domain(state, cell_a.slot_id, cell_a.pos, list_a, removed_a) {
                 return false;
             }
             changed_slots.push(cell_a.slot_id);
         }
         if removed_b != 0 {
-            if !remove_letters_from_domain(
-                state,
-                cell_b.slot_id,
-                cell_b.pos_in_slot,
-                bucket_b,
-                removed_b,
-            ) {
+            if !remove_letters_from_domain(state, cell_b.slot_id, cell_b.pos, list_b, removed_b) {
                 return false;
             }
             if !changed_slots.contains(&cell_b.slot_id) {
@@ -540,13 +498,13 @@ mod tests {
         let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
 
-        let slot0_bucket = dict.bucket(3).unwrap();
-        let cat_id = slot0_bucket.words.iter().position(|w| w == "CAT").unwrap();
+        let slot0_list = dict.word_list(3).unwrap();
+        let cat_id = slot0_list.words.iter().position(|w| w == "CAT").unwrap();
 
         state.push_level();
         state.save_domain(0);
         // Restrict domain to just the one word
-        let mut single = orca_core::bitset::BitSet::new(slot0_bucket.words.len());
+        let mut single = orca_core::bitset::BitSet::new(slot0_list.words.len());
         single.set(cat_id);
         state.domains[0].intersect(&single);
         let result = propagate(&mut state, &graph, &lists, 0);
@@ -577,10 +535,10 @@ mod tests {
         let lists = WordLists::new(&grid, &dict);
         let mut state = init_state(&grid, &dict);
 
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         // Restrict to just CAT
-        let cat_id = bucket.words.iter().position(|w| w == "CAT").unwrap();
-        let mut single = orca_core::bitset::BitSet::new(bucket.words.len());
+        let cat_id = list.words.iter().position(|w| w == "CAT").unwrap();
+        let mut single = orca_core::bitset::BitSet::new(list.words.len());
         single.set(cat_id);
         state.domains[0].intersect(&single);
 
@@ -593,13 +551,13 @@ mod tests {
     #[test]
     fn test_compute_possible_letters() {
         let dict = test_dict();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
         // Full domain: all 16 words
-        let domain = bucket.all.clone();
+        let domain = list.all.clone();
         let count = domain.count_ones();
 
         // Position 0: first letters of all words (A, C, D, O, R, T)
-        let letters = compute_possible_letters_at(&domain, count, bucket, 0);
+        let letters = compute_possible_letters_at(&domain, count, list, 0);
         assert!(letters & (1 << 0) != 0, "A should be possible at pos 0"); // A (ACE, AGE, ARC, ATE)
         assert!(letters & (1 << 2) != 0, "C should be possible at pos 0"); // C (CAT, CAR, COT)
         assert!(letters & (1 << 3) != 0, "D should be possible at pos 0"); // D (DOG, DOT)
@@ -612,10 +570,10 @@ mod tests {
     #[test]
     fn test_compute_letter_counts() {
         let dict = test_dict();
-        let bucket = dict.bucket(3).unwrap();
-        let domain = crate::state::SlotDomain::new(bucket.all.clone());
+        let list = dict.word_list(3).unwrap();
+        let domain = crate::state::SlotDomain::new(list.all.clone());
 
-        let counts = compute_letter_counts_at(&domain, bucket, 0);
+        let counts = compute_letter_counts_at(&domain, list, 0);
         // Sum of all counts at position 0 should equal total words
         let total: u32 = counts.iter().sum();
         assert_eq!(total, 16, "Letter counts at pos 0 should sum to word count");
@@ -635,17 +593,11 @@ mod tests {
 
         let count_before: u32 = state.domains.iter().map(|d| d.count()).sum();
 
-        let cell_a = CellSymInfo {
-            slot_id: 0,
-            pos_in_slot: 0,
-        };
-        let cell_b = CellSymInfo {
-            slot_id: 0,
-            pos_in_slot: 2,
-        };
+        let cell_a = SlotPos { slot_id: 0, pos: 0 };
+        let cell_b = SlotPos { slot_id: 0, pos: 2 };
 
         state.push_level();
-        let result = enforce_cell_symmetry(&mut state, &graph, &lists, &cell_a, &cell_b);
+        let result = enforce_cell_symmetry(&mut state, &graph, &lists, cell_a, cell_b);
         assert!(result, "Symmetry enforcement should succeed");
 
         let count_after: u32 = state.domains.iter().map(|d| d.count()).sum();
@@ -674,9 +626,9 @@ mod cached_mask_tests {
             })
             .collect();
         let dict = Dictionary::parse(&text).unwrap();
-        let bucket = dict.bucket(3).unwrap();
-        let mut domain = bucket.all.clone();
-        let mut letters = [ALL_LETTERS_MASK; MAX_SLOT_LEN];
+        let list = dict.word_list(3).unwrap();
+        let mut domain = list.all.clone();
+        let mut letters = [ALL_LETTERS; MAX_SLOT_LEN];
         let mut witnesses: [_; 3] = std::array::from_fn(|_| crate::witnesses::Witnesses::default());
         for phase in 0..3 {
             if phase == 1 {
@@ -684,21 +636,21 @@ mod cached_mask_tests {
                     domain.blocks_mut()[word / 64] &= !(1 << (word % 64));
                 }
             } else if phase == 2 {
-                domain = bucket.all.clone();
-                letters.fill(ALL_LETTERS_MASK); // New propagation call after backtracking.
+                domain = list.all.clone();
+                letters.fill(ALL_LETTERS); // New propagation call after backtracking.
             }
             assert!(!few_candidates(
                 domain.count_ones(),
-                bucket,
+                list,
                 COUNTING_WORDS_PER_BLOCK
             ));
             for pos in 0..3 {
-                letters[pos] = witnesses[pos].letters(&domain, bucket, pos, letters[pos]);
+                letters[pos] = witnesses[pos].letters(&domain, list, pos, letters[pos]);
             }
             for (pos, &mask) in letters.iter().take(3).enumerate() {
                 assert_eq!(
                     mask,
-                    compute_possible_letters_at(&domain, domain.count_ones(), bucket, pos)
+                    compute_possible_letters_at(&domain, domain.count_ones(), list, pos)
                 );
             }
         }
@@ -724,7 +676,7 @@ mod persistent_mask_tests {
             .collect();
         Dictionary::parse(&text).unwrap()
     }
-    fn refresh(state: &mut SolverState, bucket: &orca_core::dict::LengthBucket) {
+    fn refresh(state: &mut SolverState, list: &orca_core::dict::WordList) {
         let d = &mut state.domains[0];
         let mut masks = d.letter_masks;
         for (pos, mask) in masks.iter().take(3).enumerate() {
@@ -733,14 +685,14 @@ mod persistent_mask_tests {
                 d.candidates().iter_ones().collect::<Vec<_>>()
             );
             assert_eq!(d.count(), d.candidates().count_ones());
-            let exact = compute_possible_letters_at(d.candidates(), d.count(), bucket, pos);
+            let exact = compute_possible_letters_at(d.candidates(), d.count(), list, pos);
             assert_eq!(exact & !mask, 0, "cached mask must never exclude support");
         }
-        batch_compute_possible_letters(d, bucket, 7, &mut masks);
+        batch_compute_possible_letters(d, list, 7, &mut masks);
         for (pos, mask) in masks.iter().take(3).enumerate() {
             assert_eq!(
                 *mask,
-                compute_possible_letters_at(d.candidates(), d.count(), bucket, pos)
+                compute_possible_letters_at(d.candidates(), d.count(), list, pos)
             );
         }
         d.letter_masks = masks;
@@ -748,7 +700,7 @@ mod persistent_mask_tests {
     #[test]
     fn nested_backtracking_restores_masks_and_candidates_together() {
         let dict = dictionary();
-        let b = dict.bucket(3).unwrap();
+        let b = dict.word_list(3).unwrap();
         let mut state = SolverState::new(vec![SlotDomain::new(b.all.clone())]);
         refresh(&mut state, b);
         let root_masks = state.domains[0].letter_masks;
@@ -776,7 +728,7 @@ mod persistent_mask_tests {
     #[test]
     fn refinement_without_candidate_changes_needs_no_new_snapshot() {
         let dict = dictionary();
-        let b = dict.bucket(3).unwrap();
+        let b = dict.word_list(3).unwrap();
         let mut state = SolverState::new(vec![SlotDomain::new(b.all.clone())]);
         state.push_level();
         refresh(&mut state, b);
@@ -802,24 +754,19 @@ mod propagation_cache_tests {
     use orca_core::dict::Dictionary;
 
     fn assert_matches_words(state: &SolverState, graph: &ConstraintGraph, lists: &WordLists) {
-        for &(crossing_idx, side) in graph.neighbors.iter().flatten() {
-            let crossing = &graph.crossings[crossing_idx];
-            let source = if side {
-                crossing.slot_a
-            } else {
-                crossing.slot_b
-            };
-            let (neighbor, pos, neighbor_pos) = graph.crossing_info(crossing_idx, side);
-            let bucket = lists.get(source).unwrap();
+        let sources = graph.links.iter().enumerate();
+        let links = sources.flat_map(|(source, links)| links.iter().map(move |l| (source, l)));
+        for (source, &Link { pos, neighbor, .. }) in links {
+            let list = lists.get(source).unwrap();
             let domain = &state.domains[source];
             let letters = domain.candidates().iter_ones().fold(0u32, |mask, word| {
-                mask | 1 << bucket.word_bytes[word * bucket.word_len() + pos]
+                mask | 1 << list.word_bytes[word * list.word_len() + pos]
             });
             assert_eq!(letters & !domain.letter_masks[pos], 0);
-            let other = lists.get(neighbor).unwrap();
-            for word in state.domains[neighbor].candidates().iter_ones() {
+            let other = lists.get(neighbor.slot_id).unwrap();
+            for word in state.domains[neighbor.slot_id].candidates().iter_ones() {
                 assert_ne!(
-                    letters & (1 << other.word_bytes[word * other.word_len() + neighbor_pos]),
+                    letters & (1 << other.word_bytes[word * other.word_len() + neighbor.pos]),
                     0
                 );
             }
@@ -845,12 +792,12 @@ mod propagation_cache_tests {
         let mut state = SolverState::new(init_domains(&grid, &dict));
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
         let root = state.domains.clone();
-        let bucket = dict.bucket(3).unwrap();
-        let cutoff = PROPAGATION_WORDS_PER_BLOCK * bucket.all.blocks().len();
+        let list = dict.word_list(3).unwrap();
+        let cutoff = PROPAGATION_WORDS_PER_BLOCK * list.all.blocks().len();
         for count in [600, cutoff + 1, cutoff, 1, cutoff, cutoff + 1, 600] {
             state.push_level();
             state.save_domain(0);
-            let mut subset = bucket.all.clone();
+            let mut subset = list.all.clone();
             for word in count..729 {
                 subset.blocks_mut()[word / 64] &= !(1 << (word % 64));
             }
@@ -861,7 +808,7 @@ mod propagation_cache_tests {
             let mut fresh = state.clone();
             fresh.prop_witnesses.clear();
             for domain in &mut fresh.domains {
-                domain.letter_masks.fill(ALL_LETTERS_MASK);
+                domain.letter_masks.fill(ALL_LETTERS);
             }
             let slots: Vec<_> = (0..grid.slots.len()).collect();
             assert!(propagate_from_slots(&mut fresh, &graph, &lists, &slots));

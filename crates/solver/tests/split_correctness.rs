@@ -52,7 +52,7 @@ fn mid_search_split_preserves_solution_set() {
         .map(|s| s.grid_text.clone())
         .collect();
     for sp in &split.sub_partitions {
-        let sp_grid = Grid::parse(&sp.grid_contents).expect("parse sub-partition");
+        let sp_grid = Grid::parse(&sp.grid_text).expect("parse sub-partition");
         let sp_result = solve_grid(&sp_grid, &dict, &quiet, 0, None);
         assert!(sp_result.exhausted);
         for s in sp_result.solutions {

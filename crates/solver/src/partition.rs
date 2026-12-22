@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 use std::rc::Rc;
 
 use orca_core::dict::Dictionary;
-use orca_core::grid::{set_cell_in_grid_text, Grid};
+use orca_core::grid::{set_cell_in_grid_text, Grid, SlotPos};
 
 use crate::propagate::{enforce_cell_symmetry, propagate_from_slots};
 use crate::search::{
@@ -44,7 +44,7 @@ fn partition_weight(state: &crate::state::SolverState, grid: &Grid) -> f64 {
     grid.slots
         .iter()
         .enumerate()
-        .filter(|(i, s)| s.constrained && !s.check_only && state.domains[*i].count() > 1)
+        .filter(|(i, s)| s.is_fill() && state.domains[*i].count() > 1)
         .map(|(i, _)| (state.domains[i].count() as f64).log2())
         .sum()
 }
@@ -64,7 +64,7 @@ struct QueueEntry {
 
 /// A branching cell limited to some letters, in both slots that cross there.
 struct Restriction {
-    affected: [(usize, usize); 2],
+    affected: [SlotPos; 2],
     letters: u32,
 }
 
@@ -136,7 +136,7 @@ pub fn generate_partitions(
     // Splitting starts here: nothing before this point is ever undone.
     state.trail = Trail::default();
 
-    let symmetric = |state: &mut SolverState| match &config.symmetry_break_cells {
+    let symmetric = |state: &mut SolverState| match config.symmetry_break_cells {
         Some((a, b)) => enforce_cell_symmetry(state, &graph, &lists, a, b),
         None => true,
     };
@@ -145,7 +145,7 @@ pub fn generate_partitions(
     }
     let apply = |state: &mut SolverState, r: &Restriction| {
         restrict_cell(state, &lists, r)
-            && propagate_from_slots(state, &graph, &lists, &r.affected.map(|(slot, _)| slot))
+            && propagate_from_slots(state, &graph, &lists, &r.affected.map(|cell| cell.slot_id))
             && symmetric(state)
     };
 
@@ -191,7 +191,7 @@ pub fn generate_partitions(
                 letters,
             };
             if apply(&mut state, &restriction) {
-                let (grid_text, seed_desc, seed_cells) = seed_cell(&entry, &branch, letters);
+                let (grid_text, seed_desc, seed_cells) = seed_cell(&grid, &entry, &branch, letters);
                 heap.push(QueueEntry {
                     weight: partition_weight(&state, &grid),
                     parent: Rc::clone(&domains),
@@ -238,24 +238,28 @@ fn group_letters(mask: u32, max_groups: usize) -> Vec<u32> {
 
 /// Keep only words allowed by `restriction`. Returns false if a slot has none left.
 fn restrict_cell(state: &mut SolverState, lists: &WordLists, restriction: &Restriction) -> bool {
-    restriction.affected.iter().all(|&(slot_id, pos)| {
-        let Some(bucket) = lists.get(slot_id) else {
-            return false;
-        };
-        state.save_domain(slot_id);
-        state.domains[slot_id].restrict_letters(bucket, pos, restriction.letters);
-        !state.domains[slot_id].is_empty()
-    })
+    restriction
+        .affected
+        .iter()
+        .all(|&SlotPos { slot_id, pos }| {
+            let Some(list) = lists.get(slot_id) else {
+                return false;
+            };
+            state.save_domain(slot_id);
+            state.domains[slot_id].restrict_letters(list, pos, restriction.letters);
+            !state.domains[slot_id].is_empty()
+        })
 }
 
 /// The grid text, description and seeds of `parent` with the branching cell limited
 /// to `letters`.
 fn seed_cell(
+    grid: &Grid,
     parent: &QueueEntry,
     branch: &BranchPoint,
     letters: u32,
 ) -> (String, String, Vec<SeedCell>) {
-    let (row, col) = (branch.row, branch.col);
+    let (row, col) = grid.coords(branch.cell);
     let mut token: String = ('A'..='Z')
         .enumerate()
         .filter(|(i, _)| letters & (1 << i) != 0)

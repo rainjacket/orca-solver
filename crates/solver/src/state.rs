@@ -1,7 +1,7 @@
 //! Solver state: per-slot candidate domains with trail-based backtracking.
 
-use orca_core::bitset::BitSet;
-use orca_core::dict::Dictionary;
+use orca_core::bitset::{BitSet, ALL_LETTERS};
+use orca_core::dict::{Dictionary, WordList};
 use orca_core::domain::{BlockStack, CandidateSet, Snapshot};
 use orca_core::grid::Grid;
 
@@ -23,7 +23,7 @@ impl SlotDomain {
     pub fn new(candidates: BitSet) -> Self {
         Self {
             values: CandidateSet::new(candidates),
-            letter_masks: [(1 << 26) - 1; MAX_SLOT_LEN],
+            letter_masks: [ALL_LETTERS; MAX_SLOT_LEN],
         }
     }
     pub fn candidates(&self) -> &BitSet {
@@ -40,13 +40,8 @@ impl SlotDomain {
         self.values.intersect(other.blocks());
     }
     /// Snapshotting and propagation scheduling remain the caller's responsibility.
-    pub(crate) fn restrict_letters(
-        &mut self,
-        bucket: &orca_core::dict::LengthBucket,
-        pos: usize,
-        allowed: u32,
-    ) -> u32 {
-        bucket.intersect_letter_union(pos, allowed, &mut self.values)
+    pub(crate) fn restrict_letters(&mut self, list: &WordList, pos: usize, allowed: u32) -> u32 {
+        list.intersect_letter_union(pos, allowed, &mut self.values)
     }
     pub(crate) fn remove(&mut self, words: &BitSet) {
         self.values.remove(words);
@@ -55,7 +50,7 @@ impl SlotDomain {
         self.count() == 0
     }
     /// Switch to the ids of `list`, which holds exactly this domain's words.
-    pub(crate) fn renumber(&mut self, list: &orca_core::dict::LengthBucket) {
+    pub(crate) fn renumber(&mut self, list: &WordList) {
         debug_assert_eq!(self.count() as usize, list.words.len());
         self.values = CandidateSet::new(list.all.clone());
     }
@@ -66,8 +61,8 @@ pub fn init_domains(grid: &Grid, dict: &Dictionary) -> Vec<SlotDomain> {
     grid.slots
         .iter()
         .map(|slot| {
-            if let Some(bucket) = dict.bucket(slot.len) {
-                SlotDomain::new(bucket.all.clone())
+            if let Some(list) = dict.word_list(slot.len) {
+                SlotDomain::new(list.all.clone())
             } else {
                 SlotDomain::new(BitSet::new(0))
             }
@@ -144,7 +139,7 @@ pub struct SolverState {
     // Reusable scratch buffers for propagation (avoid per-node allocation).
     /// Bitset tracking which slots are in the propagation queue.
     pub(crate) prop_queue_bits: Vec<u64>,
-    /// Last applied letter mask per directed arc (crossing_idx * 2 + side).
+    /// Last applied letter mask per link.
     /// Reset each propagation call: restored neighbors may need filtering again.
     pub(crate) last_applied_letters: Vec<u32>,
     /// Positive witnesses are revalidated against the current domain, not trailed.
@@ -156,7 +151,7 @@ impl SolverState {
         SolverState {
             domains,
             trail: Trail::default(),
-            stats: SolverStats::new(),
+            stats: SolverStats::default(),
             prop_queue_bits: Vec::new(),
             last_applied_letters: Vec::new(),
             prop_witnesses: Vec::new(),
@@ -298,17 +293,17 @@ mod tests {
     #[test]
     fn test_restrict_vs_intersect() {
         let dict = test_dict();
-        let bucket = dict.bucket(3).unwrap();
+        let list = dict.word_list(3).unwrap();
 
         // Both should produce the same result
-        let mut d1 = SlotDomain::new(bucket.all.clone());
-        let mut d2 = SlotDomain::new(bucket.all.clone());
-        let filter = &bucket.letter_bits[0][2]; // words with C at position 0
+        let mut d1 = SlotDomain::new(list.all.clone());
+        let mut d2 = SlotDomain::new(list.all.clone());
+        let filter = &list.letter_bits[0][2]; // words with C at position 0
 
         d1.intersect(filter);
-        let removed = d2.restrict_letters(bucket, 0, 1 << 2);
-        assert_eq!(removed, bucket.all.count_ones() - filter.count_ones());
-        assert_eq!(d2.restrict_letters(bucket, 0, 1 << 2), 0);
+        let removed = d2.restrict_letters(list, 0, 1 << 2);
+        assert_eq!(removed, list.all.count_ones() - filter.count_ones());
+        assert_eq!(d2.restrict_letters(list, 0, 1 << 2), 0);
 
         assert_eq!(d1.count(), d2.count());
         assert_eq!(d1.candidates().count_ones(), d2.candidates().count_ones());
