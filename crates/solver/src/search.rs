@@ -1,5 +1,8 @@
 //! Branching search with explicit stack and mid-search splitting.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use crate::constraint::ConstraintGraph;
 use orca_core::dict::Dictionary;
 use orca_core::grid::{set_letter_in_grid_text, Grid};
@@ -39,6 +42,17 @@ pub struct SearchConfig {
     pub split_after_nodes: u64,
     /// Maximum crossings to evaluate when choosing where to branch (0 = no limit).
     pub crossing_scan_limit: usize,
+    /// Set from another thread to stop the search at the next node. The result is
+    /// then reported as not exhausted.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl SearchConfig {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for SearchConfig {
@@ -50,6 +64,7 @@ impl Default for SearchConfig {
             split_timeout_secs: 0,
             split_after_nodes: 0,
             crossing_scan_limit: 15,
+            cancel: None,
         }
     }
 }
@@ -145,14 +160,24 @@ fn validate_fill<'a>(
     Some(assignments)
 }
 
-/// Format a solution as (grid_text, word_list) from an assignment vector.
-fn format_solution(grid: &Grid, assignments: &[Option<&str>]) -> (String, Vec<String>) {
-    let grid_text = grid.format_filled(assignments);
-    let words = assignments
-        .iter()
-        .filter_map(|a| a.map(|s| s.to_string()))
-        .collect();
-    (grid_text, words)
+/// One complete fill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Solution {
+    /// The filled grid, one line per row.
+    pub grid_text: String,
+    /// The entries in slot order.
+    pub words: Vec<String>,
+}
+
+fn format_solution(grid: &Grid, assignments: &[Option<&str>]) -> Solution {
+    Solution {
+        grid_text: grid.format_filled(assignments),
+        words: assignments
+            .iter()
+            .flatten()
+            .map(|s| s.to_string())
+            .collect(),
+    }
 }
 
 /// Check whether all constrained non-check-only slots have a single candidate.
@@ -178,7 +203,7 @@ pub enum PrepareOutcome {
     /// Normal case: search tree has a real choice point to split on.
     Ready(PreparedSearch),
     /// The grid was solved trivially (all slots had exactly 1 candidate after propagation).
-    TrivialSolution(Vec<(String, Vec<String>)>),
+    TrivialSolution(Solution),
     /// No solutions exist (contradiction during initial propagation).
     NoSolutions,
 }
@@ -193,8 +218,7 @@ pub struct SubPartition {
 
 /// Result of executing a single partition.
 pub struct PartitionResult {
-    /// Filled grids as (grid_text, word_list) pairs.
-    pub solutions: Vec<(String, Vec<String>)>,
+    pub solutions: Vec<Solution>,
     pub stats: SolverStats,
     /// Whether this partition's own search ran to completion. Note that
     /// `exhausted: true` with non-empty `sub_partitions` means work remains:
@@ -246,8 +270,7 @@ pub fn prepare_search(
     if all_slots_assigned(&state, grid) {
         match validate_fill(&state, dict, grid, disallow_shared_substring) {
             Some(assignments) => {
-                let (grid_text, words) = format_solution(grid, &assignments);
-                PrepareOutcome::TrivialSolution(vec![(grid_text, words)])
+                PrepareOutcome::TrivialSolution(format_solution(grid, &assignments))
             }
             None => PrepareOutcome::NoSolutions,
         }
@@ -267,6 +290,29 @@ pub fn solve_grid(
     disallow_shared_substring: usize,
     grid_text: Option<&str>,
 ) -> PartitionResult {
+    let mut solutions = Vec::new();
+    let mut result = solve_grid_streaming(
+        grid,
+        dict,
+        config,
+        disallow_shared_substring,
+        grid_text,
+        &mut |solution| solutions.push(solution),
+    );
+    result.solutions = solutions;
+    result
+}
+
+/// Like [`solve_grid`], but passes each solution to `on_solution` as it is found
+/// instead of returning them all in `PartitionResult::solutions`.
+pub fn solve_grid_streaming(
+    grid: &Grid,
+    dict: &Dictionary,
+    config: &SearchConfig,
+    disallow_shared_substring: usize,
+    grid_text: Option<&str>,
+    on_solution: &mut dyn FnMut(Solution),
+) -> PartitionResult {
     let (mut state, graph) = match setup(grid, dict) {
         Some(sg) => sg,
         None => return PartitionResult::empty(),
@@ -279,7 +325,6 @@ pub fn solve_grid(
         }
     }
 
-    let mut solutions = Vec::new();
     state.stats.start();
     let (result, sub_partitions) = search(
         &mut state,
@@ -289,13 +334,13 @@ pub fn solve_grid(
         config,
         disallow_shared_substring,
         &mut |grid, assignments| {
-            solutions.push(format_solution(grid, assignments));
+            on_solution(format_solution(grid, assignments));
         },
         grid_text,
     );
 
     PartitionResult {
-        solutions,
+        solutions: Vec::new(),
         stats: state.stats,
         exhausted: result,
         sub_partitions,
@@ -569,6 +614,9 @@ where
     // Outer loop: at each iteration we've arrived at a new node to explore
     // (either the root, or we just descended after a successful propagation).
     'descend: loop {
+        if config.cancelled() {
+            return (false, sub_partitions);
+        }
         state.stats.nodes += 1;
 
         // Progress reporting (legacy stderr)
@@ -810,7 +858,8 @@ mod tests {
         let result = super::solve_grid(&grid, &dict, &config, 0, None);
         assert!(result.exhausted, "Should exhaust the search space");
         // Every solution should have no duplicate words
-        for (_, words) in &result.solutions {
+        for solution in &result.solutions {
+            let words = &solution.words;
             let unique: HashSet<&str> = words.iter().map(|s| s.as_str()).collect();
             assert_eq!(
                 unique.len(),
