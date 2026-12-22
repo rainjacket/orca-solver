@@ -1,7 +1,7 @@
 //! Solver state: per-slot candidate domains with trail-based backtracking.
 
 use orca_core::bitset::{BitSet, ALL_LETTERS};
-use orca_core::dict::{Dictionary, WordList};
+use orca_core::dict::WordList;
 use orca_core::domain::{BlockStack, CandidateSet, Snapshot};
 use orca_core::grid::Grid;
 
@@ -54,20 +54,6 @@ impl SlotDomain {
         debug_assert_eq!(self.count() as usize, list.words.len());
         self.values = CandidateSet::new(list.all.clone());
     }
-}
-
-/// Initialize domains for all slots from the dictionary.
-pub fn init_domains(grid: &Grid, dict: &Dictionary) -> Vec<SlotDomain> {
-    grid.slots
-        .iter()
-        .map(|slot| {
-            if let Some(list) = dict.word_list(slot.len) {
-                SlotDomain::new(list.all.clone())
-            } else {
-                SlotDomain::new(BitSet::new(0))
-            }
-        })
-        .collect()
 }
 
 /// One slot's domain as it was at the start of a decision level.
@@ -208,6 +194,7 @@ impl Trail {
 mod tests {
     use super::*;
     use crate::test_utils::test_dict;
+    use crate::word_lists::WordLists;
     fn trim(domain: &mut SlotDomain, count: usize) {
         let mut filter = domain.candidates().clone();
         let ids: Vec<_> = filter.iter_ones().skip(count).collect();
@@ -222,7 +209,7 @@ mod tests {
     fn test_push_pop_roundtrip() {
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = test_dict();
-        let domains = init_domains(&grid, &dict);
+        let domains = WordLists::new(&grid, &dict).domains();
         let mut state = SolverState::new(domains);
 
         let original_count = state.domains[0].count();
@@ -241,7 +228,7 @@ mod tests {
     fn test_save_domain_dedup() {
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = test_dict();
-        let domains = init_domains(&grid, &dict);
+        let domains = WordLists::new(&grid, &dict).domains();
         let mut state = SolverState::new(domains);
 
         let original_count = state.domains[0].count();
@@ -264,7 +251,7 @@ mod tests {
     fn test_nested_levels() {
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = test_dict();
-        let domains = init_domains(&grid, &dict);
+        let domains = WordLists::new(&grid, &dict).domains();
         let mut state = SolverState::new(domains);
 
         let count_0 = state.domains[0].count();

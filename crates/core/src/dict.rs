@@ -74,7 +74,7 @@ pub struct WordList {
 
 impl WordList {
     /// Index `words`, all of length `len`. Word ids follow their order.
-    fn new(len: usize, words: Vec<String>) -> Self {
+    pub fn new(len: usize, words: Vec<String>) -> Self {
         let num_words = words.len();
         let mut letter_bits: Vec<[BitSet; 26]> = (0..len)
             .map(|_| std::array::from_fn(|_| BitSet::new(num_words)))
