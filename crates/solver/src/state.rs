@@ -54,6 +54,11 @@ impl SlotDomain {
     pub fn is_empty(&self) -> bool {
         self.count() == 0
     }
+    /// Switch to the ids of `list`, which holds exactly this domain's words.
+    pub(crate) fn renumber(&mut self, list: &orca_core::dict::LengthBucket) {
+        debug_assert_eq!(self.count() as usize, list.words.len());
+        self.values = CandidateSet::new(list.all.clone());
+    }
 }
 
 /// Initialize domains for all slots from the dictionary.
@@ -198,7 +203,6 @@ impl SolverState {
     }
 }
 
-#[cfg(test)]
 impl Trail {
     pub(crate) fn is_empty(&self) -> bool {
         self.saved.is_empty()

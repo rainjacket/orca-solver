@@ -14,6 +14,7 @@ mod stats;
 #[cfg(test)]
 mod test_utils;
 mod witnesses;
+mod word_lists;
 
 pub use parallel::{solve_parallel, solve_parallel_streaming, ParallelProgress, ParallelResult};
 pub use partition::{generate_partitions, PartitionSpec, SeedCell, DEFAULT_MAX_PARTITIONS};

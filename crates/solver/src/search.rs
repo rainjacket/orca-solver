@@ -13,6 +13,7 @@ use crate::propagate::{
 };
 use crate::state::{init_domains, SolverState};
 use crate::stats::SolverStats;
+use crate::word_lists::WordLists;
 
 /// Resolved cell info for symmetry breaking.
 #[derive(Debug, Clone)]
@@ -96,12 +97,12 @@ pub fn resolve_cell(grid: &Grid, row: usize, col: usize) -> Option<CellSymInfo> 
 /// ambiguous one is skipped. See `Slot::check_only`.
 fn validate_fill<'a>(
     state: &SolverState,
-    dict: &'a Dictionary,
+    lists: &'a WordLists,
     grid: &Grid,
     disallow_shared_substring: usize,
 ) -> Option<Vec<Option<&'a str>>> {
     let mut assignments: Vec<Option<&str>> = vec![None; grid.slots.len()];
-    let mut word_keys = std::collections::HashSet::new();
+    let mut used_words = std::collections::HashSet::new();
     let mut all_substrings: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
     for (slot_idx, slot) in grid.slots.iter().enumerate() {
@@ -114,13 +115,12 @@ fn validate_fill<'a>(
         }
 
         let word_id = domain.candidates().first_one().unwrap();
-        let bucket = dict.bucket(slot.len)?;
+        let bucket = lists.get(slot_idx)?;
         let word_text = &bucket.words[word_id];
         assignments[slot_idx] = Some(word_text.as_str());
 
-        // Duplicate check: encode (word_len, word_id) into a single u64 key
-        let word_key = (slot.len as u64) << 32 | word_id as u64;
-        if !word_keys.insert(word_key) {
+        // Compare the words themselves: equal ids in two lists can be different words.
+        if !used_words.insert(word_text.as_str()) {
             return None;
         }
 
@@ -241,13 +241,16 @@ impl PartitionResult {
 
 /// Build constraint graph, initialize domains, and run initial propagation.
 /// Returns `None` on contradiction (no solutions exist).
-fn setup(grid: &Grid, dict: &Dictionary) -> Option<(SolverState, ConstraintGraph)> {
+fn setup<'d>(
+    grid: &Grid,
+    dict: &'d Dictionary,
+) -> Option<(SolverState, ConstraintGraph, WordLists<'d>)> {
     let graph = ConstraintGraph::from_grid(grid);
-    let domains = init_domains(grid, dict);
-    let mut state = SolverState::new(domains);
+    let lists = WordLists::new(grid, dict);
+    let mut state = SolverState::new(init_domains(grid, dict));
 
-    if initial_propagate(&mut state, &graph, dict, grid) {
-        Some((state, graph))
+    if initial_propagate(&mut state, &graph, &lists, grid) {
+        Some((state, graph, lists))
     } else {
         None
     }
@@ -262,13 +265,13 @@ pub fn prepare_search(
     dict: &Dictionary,
     disallow_shared_substring: usize,
 ) -> PrepareOutcome {
-    let (state, graph) = match setup(grid, dict) {
+    let (state, graph, lists) = match setup(grid, dict) {
         Some(sg) => sg,
         None => return PrepareOutcome::NoSolutions,
     };
 
     if all_slots_assigned(&state, grid) {
-        match validate_fill(&state, dict, grid, disallow_shared_substring) {
+        match validate_fill(&state, &lists, grid, disallow_shared_substring) {
             Some(assignments) => {
                 PrepareOutcome::TrivialSolution(format_solution(grid, &assignments))
             }
@@ -313,23 +316,25 @@ pub fn solve_grid_streaming(
     grid_text: Option<&str>,
     on_solution: &mut dyn FnMut(Solution),
 ) -> PartitionResult {
-    let (mut state, graph) = match setup(grid, dict) {
+    let (mut state, graph, mut lists) = match setup(grid, dict) {
         Some(sg) => sg,
         None => return PartitionResult::empty(),
     };
 
     // Apply symmetry constraint after initial propagation
     if let Some((ref ca, ref cb)) = config.symmetry_break_cells {
-        if !enforce_cell_symmetry(&mut state, &graph, dict, grid, ca, cb) {
+        if !enforce_cell_symmetry(&mut state, &graph, &lists, ca, cb) {
             return PartitionResult::empty();
         }
     }
 
     state.stats.start();
+    // Nothing above this point is ever undone, so slots may drop words for good.
+    lists.compact(&mut state);
     let (result, sub_partitions) = search(
         &mut state,
         &graph,
-        dict,
+        &lists,
         grid,
         config,
         disallow_shared_substring,
@@ -356,7 +361,7 @@ pub fn solve_grid_streaming(
 fn find_best_crossing(
     state: &SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
+    lists: &WordLists,
     grid: &Grid,
     scan_limit: usize,
 ) -> Option<BranchPoint> {
@@ -389,11 +394,11 @@ fn find_best_crossing(
             continue;
         }
 
-        let bucket_a = match dict.bucket(slot_a.len) {
+        let bucket_a = match lists.get(crossing.slot_a) {
             Some(b) => b,
             None => continue,
         };
-        let bucket_b = match dict.bucket(slot_b.len) {
+        let bucket_b = match lists.get(crossing.slot_b) {
             Some(b) => b,
             None => continue,
         };
@@ -480,12 +485,12 @@ pub(crate) struct BranchPoint {
 pub(crate) fn select_branch(
     state: &SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
+    lists: &WordLists,
     grid: &Grid,
     scan_limit: usize,
 ) -> Option<BranchPoint> {
-    find_best_crossing(state, graph, dict, grid, scan_limit)
-        .or_else(|| select_branch_fallback(state, dict, grid))
+    find_best_crossing(state, graph, lists, grid, scan_limit)
+        .or_else(|| select_branch_fallback(state, lists, grid))
 }
 
 /// Fallback for `select_branch`: pick the smallest-domain undecided slot
@@ -493,7 +498,7 @@ pub(crate) fn select_branch(
 /// have multiple viable letters (typically once per solution, at the leaf).
 fn select_branch_fallback(
     state: &SolverState,
-    dict: &Dictionary,
+    lists: &WordLists,
     grid: &Grid,
 ) -> Option<BranchPoint> {
     // MRV: pick the constrained, non-check-only slot with smallest domain > 1.
@@ -505,7 +510,7 @@ fn select_branch_fallback(
         .min_by_key(|(i, _)| state.domains[*i].count())
         .map(|(i, _)| i)?;
 
-    let bucket = dict.bucket(grid.slots[slot_id].len)?;
+    let bucket = lists.get(slot_id)?;
     let count = state.domains[slot_id].count();
     let slot_len = grid.slots[slot_id].len;
 
@@ -537,7 +542,7 @@ fn select_branch_fallback(
 /// report the solution. Returns true if we should stop (MaxSolutions reached).
 fn check_solution<F>(
     state: &mut SolverState,
-    dict: &Dictionary,
+    lists: &WordLists,
     grid: &Grid,
     config: &SearchConfig,
     disallow_shared_substring: usize,
@@ -546,7 +551,7 @@ fn check_solution<F>(
 where
     F: FnMut(&Grid, &[Option<&str>]),
 {
-    let assignments = match validate_fill(state, dict, grid, disallow_shared_substring) {
+    let assignments = match validate_fill(state, lists, grid, disallow_shared_substring) {
         Some(a) => a,
         None => {
             state.stats.dupes_skipped += 1;
@@ -583,7 +588,7 @@ struct SearchFrame {
 fn search<F>(
     state: &mut SolverState,
     graph: &ConstraintGraph,
-    dict: &Dictionary,
+    lists: &WordLists,
     grid: &Grid,
     config: &SearchConfig,
     disallow_shared_substring: usize,
@@ -639,13 +644,13 @@ where
         }
 
         // Select the next cell to branch on
-        let branch = select_branch(state, graph, dict, grid, config.crossing_scan_limit);
+        let branch = select_branch(state, graph, lists, grid, config.crossing_scan_limit);
 
         // A branch point always has 2+ viable letters: select_branch never
         // returns a single-viable cell (propagation resolves those on its own),
         // so there is no separate forced-move path.
         if let Some(ref b) = branch {
-            if dict.bucket(grid.slots[b.slot_id].len).is_none() {
+            if lists.get(b.slot_id).is_none() {
                 state.stats.backtracks += 1;
             } else if post_split {
                 // Post-split: emit sub-partitions instead of descending.
@@ -681,7 +686,7 @@ where
             // Leaf: all constrained non-check-only domains are singletons
             if check_solution(
                 state,
-                dict,
+                lists,
                 grid,
                 config,
                 disallow_shared_substring,
@@ -716,7 +721,7 @@ where
                 let letter = frame.remaining_letters.trailing_zeros() as u8;
                 frame.remaining_letters &= frame.remaining_letters - 1;
 
-                let bucket = dict.bucket(grid.slots[frame.slot_id].len).unwrap();
+                let bucket = lists.get(frame.slot_id).unwrap();
 
                 state.push_level();
                 state.save_domain(frame.slot_id);
@@ -732,12 +737,12 @@ where
                 }
 
                 // Propagate from the restricted slot
-                let prop_result = propagate(state, graph, dict, grid, frame.slot_id);
+                let prop_result = propagate(state, graph, lists, frame.slot_id);
 
                 if prop_result {
                     // Symmetry check
                     if let Some((ref ca, ref cb)) = config.symmetry_break_cells {
-                        if !enforce_cell_symmetry(state, graph, dict, grid, ca, cb) {
+                        if !enforce_cell_symmetry(state, graph, lists, ca, cb) {
                             state.stats.backtracks += 1;
                             state.pop_level();
                             continue; // try next letter

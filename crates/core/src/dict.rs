@@ -73,6 +73,35 @@ pub struct LengthBucket {
 }
 
 impl LengthBucket {
+    /// Index `words`, all of length `len`. Word ids follow their order.
+    fn new(len: usize, words: Vec<String>) -> Self {
+        let num_words = words.len();
+        let mut letter_bits: Vec<[BitSet; 26]> = (0..len)
+            .map(|_| std::array::from_fn(|_| BitSet::new(num_words)))
+            .collect();
+        let mut word_bytes = Vec::with_capacity(num_words * len);
+        for (word_id, word) in words.iter().enumerate() {
+            for (pos, ch) in word.bytes().enumerate() {
+                let letter = ch - b'A';
+                letter_bits[pos][letter as usize].set(word_id);
+                word_bytes.push(letter);
+            }
+        }
+        LengthBucket {
+            unions: (0..len).map(|_| OnceLock::new()).collect(),
+            words,
+            letter_bits,
+            all: BitSet::new_all_set(num_words),
+            word_bytes,
+        }
+    }
+
+    /// A bucket of only the given words, in the same order but with new ids.
+    pub fn subset(&self, word_ids: &BitSet) -> Self {
+        let words = word_ids.iter_ones().map(|id| self.words[id].clone());
+        LengthBucket::new(self.word_len(), words.collect())
+    }
+
     /// Word length for this bucket.
     pub fn word_len(&self) -> usize {
         self.letter_bits.len()
@@ -313,32 +342,7 @@ impl Dictionary {
         let max_len = by_length.keys().copied().max().unwrap_or(0);
         let mut buckets: Vec<Option<LengthBucket>> = (0..=max_len).map(|_| None).collect();
         for (len, words) in by_length {
-            let num_words = words.len();
-            let all = BitSet::new_all_set(num_words);
-
-            // Build letter_bits index
-            let mut letter_bits: Vec<[BitSet; 26]> = Vec::with_capacity(len);
-            for _ in 0..len {
-                letter_bits.push(std::array::from_fn(|_| BitSet::new(num_words)));
-            }
-
-            // Build flat word_bytes array and letter_bits index in one pass
-            let mut word_bytes = vec![0u8; num_words * len];
-            for (word_id, word) in words.iter().enumerate() {
-                for (pos, ch) in word.bytes().enumerate() {
-                    let letter = (ch - b'A') as usize;
-                    letter_bits[pos][letter].set(word_id);
-                    word_bytes[word_id * len + pos] = letter as u8;
-                }
-            }
-
-            buckets[len] = Some(LengthBucket {
-                unions: (0..len).map(|_| OnceLock::new()).collect(),
-                words,
-                letter_bits,
-                all,
-                word_bytes,
-            });
+            buckets[len] = Some(LengthBucket::new(len, words));
         }
 
         Ok(Dictionary { buckets })
@@ -418,6 +422,20 @@ mod tests {
 
     fn test_dict() -> &'static str {
         "CAT;50\nDOG;40\nCAR;45\nRAT;30\nTAR;35\nARC;25\nFISH;60\nDISH;55\nWISH;50\nHELLO;70\nWORLD;65\n"
+    }
+
+    #[test]
+    fn subset_reindexes_the_kept_words() {
+        let dict = Dictionary::parse(test_dict()).unwrap();
+        let full = dict.bucket(3).unwrap(); // ARC CAR CAT DOG RAT TAR
+        let subset = full.subset(&full.letter_bits[1][0]); // second letter A
+        assert_eq!(subset.words, ["CAR", "CAT", "RAT", "TAR"]);
+        assert_eq!(subset.all.count_ones(), 4);
+        assert_eq!(
+            subset.letter_bits[0][2].iter_ones().collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(subset.word_bytes[..6], [2, 0, 17, 2, 0, 19]);
     }
 
     #[test]
