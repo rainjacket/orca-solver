@@ -361,7 +361,7 @@ mod tests {
         let solve = |text: &str| {
             let grid = Grid::parse(text).unwrap();
             let result = solve_grid(&grid, &dict, &config, 0, None);
-            let fills: Vec<_> = result.solutions.into_iter().map(|s| s.0).collect();
+            let fills: Vec<_> = result.solutions.into_iter().map(|s| s.grid_text).collect();
             (fills, result.stats.nodes)
         };
         let (mut expected, _) = solve(grid_text);

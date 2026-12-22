@@ -26,9 +26,9 @@ fn escape_json_string(s: &str) -> String {
     out
 }
 
-fn solutions_to_json(solutions: &[(String, Vec<String>)]) -> String {
+fn solutions_to_json(solutions: &[String]) -> String {
     let mut json = String::from("[");
-    for (i, (grid_text, _)) in solutions.iter().enumerate() {
+    for (i, grid_text) in solutions.iter().enumerate() {
         if i > 0 {
             json.push(',');
         }
@@ -40,7 +40,7 @@ fn solutions_to_json(solutions: &[(String, Vec<String>)]) -> String {
 
 /// Generate a self-contained HTML solution browser file.
 pub fn generate_html_browser(
-    solutions: &[(String, Vec<String>)],
+    solutions: &[String],
     grid_rows: usize,
     grid_cols: usize,
     output_path: &std::path::Path,
