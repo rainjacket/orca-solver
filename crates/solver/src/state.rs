@@ -88,6 +88,45 @@ pub(crate) struct Trail {
     blocks: BlockStack,
 }
 
+/// The domains of every slot, storing only nonempty candidate blocks. Partition
+/// generation keeps thousands of these queued at once.
+pub(crate) struct PackedDomains {
+    blocks: BlockStack,
+    candidates: Box<[Snapshot]>,
+    /// Letter masks of all slots end to end, without the unused tail positions.
+    letter_masks: Box<[u32]>,
+}
+
+impl PackedDomains {
+    pub(crate) fn pack(domains: &[SlotDomain], grid: &Grid) -> Self {
+        let mut blocks = BlockStack::default();
+        let candidates = domains.iter().map(|d| d.values.save(&mut blocks)).collect();
+        blocks.shrink_to_fit();
+        let letter_masks = domains
+            .iter()
+            .zip(&grid.slots)
+            .flat_map(|(d, slot)| &d.letter_masks[..slot.len])
+            .copied()
+            .collect();
+        PackedDomains {
+            blocks,
+            candidates,
+            letter_masks,
+        }
+    }
+
+    /// Overwrite `domains`, which must belong to the same grid and dictionary.
+    pub(crate) fn unpack(&self, domains: &mut [SlotDomain], grid: &Grid) {
+        let mut masks = &self.letter_masks[..];
+        for ((domain, slot), saved) in domains.iter_mut().zip(&grid.slots).zip(&self.candidates) {
+            domain.values.load(&self.blocks, saved);
+            let (own, rest) = masks.split_at(slot.len);
+            domain.letter_masks[..slot.len].copy_from_slice(own);
+            masks = rest;
+        }
+    }
+}
+
 /// The complete state of the solver during search.
 #[derive(Clone)]
 pub struct SolverState {

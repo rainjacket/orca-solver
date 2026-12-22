@@ -121,6 +121,7 @@ fn solve_parallel_inner(
     let partition_specs = generate_partitions(
         grid_text,
         dict,
+        config,
         disallow_shared_substring,
         max_partitions,
         None,
@@ -166,11 +167,9 @@ fn solve_parallel_inner(
             let dropped_work = Arc::clone(&dropped_work);
             let progress = progress.clone();
             let config = SearchConfig {
-                max_solutions: config.max_solutions,
                 progress_interval: 0,
-                symmetry_break_cells: config.symmetry_break_cells.clone(),
-                split_timeout_secs: split_timeout,
                 split_after_nodes: 0,
+                ..config.clone()
             };
 
             s.spawn(move |_| {

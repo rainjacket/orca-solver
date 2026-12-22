@@ -244,7 +244,7 @@ fn interactive_fill() -> Result<()> {
         progress_interval: 0,
         symmetry_break_cells,
         split_timeout_secs,
-        split_after_nodes: 0,
+        ..SearchConfig::default()
     };
 
     print_fill_header(&grid, &dict, &config, disallow_shared_substring, threads);
@@ -347,7 +347,7 @@ fn cmd_fill(
         progress_interval,
         symmetry_break_cells,
         split_timeout_secs,
-        split_after_nodes: 0,
+        ..SearchConfig::default()
     };
 
     print_fill_header(&grid, &dict, &config, disallow_shared_substring, threads);

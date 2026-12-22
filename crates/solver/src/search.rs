@@ -37,6 +37,8 @@ pub struct SearchConfig {
     /// Split after this many search nodes (0 = disabled). A deterministic
     /// alternative to `split_timeout_secs`, used by tests.
     pub split_after_nodes: u64,
+    /// Maximum crossings to evaluate when choosing where to branch (0 = no limit).
+    pub crossing_scan_limit: usize,
 }
 
 impl Default for SearchConfig {
@@ -47,6 +49,7 @@ impl Default for SearchConfig {
             symmetry_break_cells: None,
             split_timeout_secs: 0,
             split_after_nodes: 0,
+            crossing_scan_limit: 15,
         }
     }
 }
@@ -299,22 +302,18 @@ pub fn solve_grid(
     }
 }
 
-/// Maximum crossings to evaluate before committing to the best found so far.
-/// Used by both per-node branching (`select_branch`) and partition
-/// splitting (via `find_best_crossing`). Crossings are pre-sorted by cell
-/// scan-tier then static length-sum (descending) in `ConstraintGraph::from_grid()`,
-/// so the bounded scan evaluates lower tiers, and longer slots within a tier, first.
-const CROSSING_SCAN_LIMIT: usize = 15;
-
 /// Shared crossing evaluation used by both partition splitting and per-node
-/// branching. Scans up to `CROSSING_SCAN_LIMIT` valid crossings (in the
-/// pre-sorted tier/length-sum order) and picks the one minimizing Σ_l count_a[l] * count_b[l],
-/// tie-broken by viable_count.
+/// branching. Scans up to `scan_limit` valid crossings (0 = all) and picks the one
+/// minimizing Σ_l count_a[l] * count_b[l], tie-broken by viable_count. Crossings are
+/// pre-sorted by cell scan-tier then static length-sum (descending) in
+/// `ConstraintGraph::from_grid()`, so a bounded scan evaluates lower tiers, and
+/// longer slots within a tier, first.
 fn find_best_crossing(
     state: &SolverState,
     graph: &ConstraintGraph,
     dict: &Dictionary,
     grid: &Grid,
+    scan_limit: usize,
 ) -> Option<BranchPoint> {
     let mut best_score = (u64::MAX, u64::MAX);
     let mut best_choice: Option<BranchPoint> = None;
@@ -404,7 +403,7 @@ fn find_best_crossing(
             });
         }
 
-        if evaluated >= CROSSING_SCAN_LIMIT {
+        if scan_limit > 0 && evaluated >= scan_limit {
             break;
         }
     }
@@ -430,7 +429,7 @@ pub(crate) struct BranchPoint {
 
 /// Select a crossing cell for branching.
 ///
-/// Evaluates up to `CROSSING_SCAN_LIMIT` crossings (sorted by length-sum)
+/// Evaluates up to `scan_limit` crossings (sorted by length-sum)
 /// using the sum-of-products heuristic. Falls back to MRV when no crossings
 /// have multiple viable letters.
 pub(crate) fn select_branch(
@@ -438,8 +437,9 @@ pub(crate) fn select_branch(
     graph: &ConstraintGraph,
     dict: &Dictionary,
     grid: &Grid,
+    scan_limit: usize,
 ) -> Option<BranchPoint> {
-    find_best_crossing(state, graph, dict, grid)
+    find_best_crossing(state, graph, dict, grid, scan_limit)
         .or_else(|| select_branch_fallback(state, dict, grid))
 }
 
@@ -591,7 +591,7 @@ where
         }
 
         // Select the next cell to branch on
-        let branch = select_branch(state, graph, dict, grid);
+        let branch = select_branch(state, graph, dict, grid, config.crossing_scan_limit);
 
         // A branch point always has 2+ viable letters: select_branch never
         // returns a single-viable cell (propagation resolves those on its own),

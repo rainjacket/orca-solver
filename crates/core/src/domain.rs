@@ -22,7 +22,16 @@ pub struct BlockStack {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     start: usize,
+    blocks: u32,
     count: u32,
+}
+
+impl BlockStack {
+    /// Drop spare capacity, for a stack that will be kept but not grown.
+    pub fn shrink_to_fit(&mut self) {
+        self.index.shrink_to_fit();
+        self.words.shrink_to_fit();
+    }
 }
 
 impl CandidateSet {
@@ -74,8 +83,24 @@ impl CandidateSet {
             .extend(self.active.iter().map(|&i| blocks[i as usize]));
         Snapshot {
             start,
+            blocks: self.active.len() as u32,
             count: self.count,
         }
+    }
+    /// Become the saved set, whatever this set holds now. Unlike `restore`, the
+    /// snapshot stays on `stack`, so it can be loaded again.
+    pub fn load(&mut self, stack: &BlockStack, snapshot: &Snapshot) {
+        let range = snapshot.start..snapshot.start + snapshot.blocks as usize;
+        let blocks = self.bits.blocks_mut();
+        for &i in &self.active {
+            blocks[i as usize] = 0;
+        }
+        self.active.clear();
+        self.active.extend_from_slice(&stack.index[range.clone()]);
+        for (&i, &word) in self.active.iter().zip(&stack.words[range]) {
+            blocks[i as usize] = word;
+        }
+        self.count = snapshot.count;
     }
     /// Pop the most recent snapshot off `stack` and return to it.
     ///
@@ -256,6 +281,24 @@ mod tests {
                 check(&d);
             }
             assert!(stack.index.is_empty() && stack.words.is_empty());
+        }
+    }
+    #[test]
+    fn load_replaces_unrelated_contents() {
+        let every = |stride| {
+            let mut bits = BitSet::new(4097);
+            (0..4097).step_by(stride).for_each(|i| bits.set(i));
+            CandidateSet::new(bits)
+        };
+        let mut stack = BlockStack::default();
+        let sets = [every(1), every(1000), every(65), every(4097)];
+        let saved: Vec<_> = sets.iter().map(|s| s.save(&mut stack)).collect();
+        stack.shrink_to_fit();
+        let mut d = every(3);
+        for i in [2, 0, 3, 1, 1] {
+            d.load(&stack, &saved[i]);
+            assert_eq!(d.bits, sets[i].bits);
+            check(&d);
         }
     }
     #[test]
