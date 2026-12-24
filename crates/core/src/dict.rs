@@ -3,6 +3,7 @@
 //! indexes for O(1) candidate filtering during constraint propagation.
 
 use crate::bitset::BitSet;
+use crate::domain::{CandidateSet, Union};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
@@ -54,6 +55,9 @@ const fn union_layout() -> UnionLayout {
 }
 const UNION_LAYOUT: UnionLayout = union_layout();
 
+/// Bits in a rounded letter frequency. See [`WordList::letter_weight`].
+const WEIGHT_BITS: usize = 4;
+
 /// All words of a given length, with precomputed bitset indexes for fast filtering.
 #[derive(Debug, Clone)]
 pub struct WordList {
@@ -70,6 +74,8 @@ pub struct WordList {
     /// Flat byte array: `word_bytes[word_id * word_len() + pos]` = letter index (0-25).
     /// Eliminates String pointer chases in small-domain iteration paths.
     pub word_bytes: Vec<u8>,
+    /// `weight_bits[position][k]`: the letters whose weight has bit `k` set.
+    weight_bits: Vec<[u32; WEIGHT_BITS]>,
 }
 
 impl WordList {
@@ -87,12 +93,14 @@ impl WordList {
                 word_bytes.push(letter);
             }
         }
+        let weight_bits = letter_bits.iter().map(weight_bits).collect();
         WordList {
             unions: (0..len).map(|_| OnceLock::new()).collect(),
             words,
             letter_bits,
             all: BitSet::new_all_set(num_words),
             word_bytes,
+            weight_bits,
         }
     }
 
@@ -132,12 +140,43 @@ impl WordList {
         &self,
         pos: usize,
         allowed: u32,
-        domain: &mut crate::domain::CandidateSet,
+        domain: &mut CandidateSet,
     ) -> u32 {
         debug_assert_eq!(domain.bits().blocks().len(), self.all.blocks().len());
         let mut sources = [&[][..]; 6];
         let count = self.letter_sources(pos, allowed, &mut sources);
         domain.intersect_union(&sources, count)
+    }
+
+    /// Keep only the words with an allowed letter at each listed position. Fastest
+    /// with the most selective positions first.
+    pub fn intersect_letter_unions(&self, limits: &[(usize, u32)], domain: &mut CandidateSet) {
+        let mut limits = limits;
+        while let [(pos, allowed), rest @ ..] = limits {
+            if !domain.is_dense() {
+                break;
+            }
+            self.intersect_letter_union(*pos, *allowed, domain);
+            limits = rest;
+        }
+        const PER_PASS: usize = 4;
+        for limits in limits.chunks(PER_PASS) {
+            let mut unions: [Union; PER_PASS] = [([&[]; 6], 0); PER_PASS];
+            for ((sources, used), &(pos, allowed)) in unions.iter_mut().zip(limits) {
+                *used = self.letter_sources(pos, allowed, sources);
+            }
+            domain.intersect_unions(&unions[..limits.len()]);
+        }
+    }
+
+    /// Roughly how common the letters in a mask are at `pos`, for comparing masks at
+    /// the same position. Each letter's share of the list is rounded to a few bits,
+    /// stored so that adding up any set of letters takes one bit count per bit.
+    #[inline]
+    pub fn letter_weight(&self, pos: usize, letters: u32) -> u32 {
+        let bits = self.weight_bits[pos].iter().enumerate();
+        bits.map(|(k, with_bit)| (letters & with_bit).count_ones() << k)
+            .sum()
     }
 
     /// Select at most one precomputed subset per group. Zero and singleton
@@ -246,6 +285,22 @@ impl WordList {
         }
         Some(result)
     }
+}
+
+/// The bits of each letter's weight at one position: its word count scaled so the most
+/// common letter gets the largest weight. No letter gets 0.
+fn weight_bits(letter_bits: &[BitSet; 26]) -> [u32; WEIGHT_BITS] {
+    const MAX: u32 = (1 << WEIGHT_BITS) - 1;
+    let counts = letter_bits.each_ref().map(BitSet::count_ones);
+    let most = counts.into_iter().max().unwrap_or(0).max(1);
+    let mut bits = [0; WEIGHT_BITS];
+    for (letter, count) in counts.into_iter().enumerate() {
+        let weight = ((count * MAX + most / 2) / most).max(1);
+        for (k, with_bit) in bits.iter_mut().enumerate() {
+            *with_bit |= (weight >> k & 1) << letter;
+        }
+    }
+    bits
 }
 
 /// Why a dictionary line gives no word.
@@ -598,6 +653,49 @@ mod union_tests {
                 assert_eq!(list.intersect_letter_union(pos, mask, &mut domain), 0);
             }
         }
+    }
+
+    #[test]
+    fn limits_applied_together_match_one_at_a_time() {
+        let dict = dictionary();
+        let list = dict.lists.iter().flatten().next().unwrap();
+        let len = list.word_len();
+        let mut random = 123u32;
+        let mut next = || {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            random >> 6
+        };
+        // Every word, then few enough that most blocks are empty.
+        for stride in [1, 1000] {
+            let mut start = BitSet::new(list.words.len());
+            (0..list.words.len())
+                .step_by(stride)
+                .for_each(|id| start.set(id));
+            for _ in 0..200 {
+                let limits: Vec<_> = (0..len).map(|pos| (pos, next())).collect();
+                let mut together = CandidateSet::new(start.clone());
+                let mut one_by_one = together.clone();
+                list.intersect_letter_unions(&limits, &mut together);
+                for &(pos, allowed) in &limits {
+                    list.intersect_letter_union(pos, allowed, &mut one_by_one);
+                }
+                assert_eq!(together.bits(), one_by_one.bits());
+                assert_eq!(together.count(), one_by_one.count());
+                assert!(together.iter().eq(one_by_one.iter()));
+            }
+        }
+    }
+
+    #[test]
+    fn letter_weights_follow_frequency() {
+        // First letters: 8 A, 4 B, 1 C.
+        let words = "AAA AAB AAC AAD AAE AAF AAG AAH BAA BAB BAC BAD CAA";
+        let words = words.split(' ').map(String::from).collect();
+        let list = WordList::new(3, words);
+        let [a, b, c, unused] = [1, 2, 4, 8].map(|letter| list.letter_weight(0, letter));
+        assert_eq!((a, b, c, unused), (15, 8, 2, 1));
+        assert_eq!(list.letter_weight(0, 0b111), a + b + c);
+        assert_eq!(list.letter_weight(0, 0), 0);
     }
 
     #[test]

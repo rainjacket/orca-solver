@@ -1,50 +1,87 @@
 //! Solver state: per-slot candidate domains with trail-based backtracking.
 
-use orca_core::bitset::{BitSet, ALL_LETTERS};
+use orca_core::bitset::{bits, BitSet, ALL_LETTERS};
 use orca_core::dict::WordList;
 use orca_core::domain::{BlockStack, CandidateSet, Snapshot};
-use orca_core::grid::Grid;
+use orca_core::grid::{Grid, SlotPos};
 
 use crate::stats::SolverStats;
 
 pub(crate) use orca_core::grid::MAX_SLOT_LEN;
 
-/// Domain for a single slot: the set of candidate word_ids that are still valid.
+/// Domain for a single slot: the letters each position may have, and the words that fit.
+///
+/// Limiting a position only narrows its mask. The words it rules out are dropped later,
+/// for all waiting positions at once, by `apply_limits`.
 #[derive(Debug, Clone)]
 pub struct SlotDomain {
     values: CandidateSet,
-    /// Conservative viable-letter bounds, restored with the candidate snapshot.
-    /// Inline storage avoids an extra allocation per saved domain. Only crossing
-    /// positions are read; 32 matches propagation's maximum supported slot length.
+    /// The letters allowed at each position. May include letters no candidate has, but
+    /// never omits one that a candidate has. Inline storage avoids an extra allocation
+    /// per saved domain.
     pub(crate) letter_masks: [u32; MAX_SLOT_LEN],
+    /// Positions whose mask has not been applied to the candidates yet.
+    waiting: u32,
+    /// Estimated number of candidates once the waiting masks are applied. Equal to
+    /// `count()` when none are.
+    expected_count: f32,
 }
 
 impl SlotDomain {
     pub fn new(candidates: BitSet) -> Self {
+        let values = CandidateSet::new(candidates);
         Self {
-            values: CandidateSet::new(candidates),
+            expected_count: values.count() as f32,
+            values,
             letter_masks: [ALL_LETTERS; MAX_SLOT_LEN],
+            waiting: 0,
         }
     }
     pub fn candidates(&self) -> &BitSet {
+        debug_assert_eq!(self.waiting, 0, "limits not applied yet");
         self.values.bits()
     }
     pub fn count(&self) -> u32 {
+        debug_assert_eq!(self.waiting, 0, "limits not applied yet");
         self.values.count()
     }
     /// Enumerate only nonempty blocks, independent of the filtering threshold.
     pub fn iter_candidates(&self) -> impl Iterator<Item = usize> + '_ {
         self.values.iter()
     }
-    pub fn intersect(&mut self, other: &BitSet) {
+    /// Remove words without going through the letter masks.
+    #[cfg(test)]
+    pub(crate) fn intersect(&mut self, other: &BitSet) {
         self.values.intersect(other.blocks());
+        self.forget_limits();
     }
-    /// Snapshotting and propagation scheduling remain the caller's responsibility.
-    pub(crate) fn restrict_letters(&mut self, list: &WordList, pos: usize, allowed: u32) -> u32 {
-        list.intersect_letter_union(pos, allowed, &mut self.values)
+    /// Allow only some letters at a position from now on.
+    fn limit_letters(&mut self, list: &WordList, pos: usize, allowed: u32) {
+        let before = self.letter_masks[pos];
+        let after = before & allowed;
+        self.letter_masks[pos] = after;
+        self.waiting |= 1 << pos;
+        self.expected_count *=
+            list.letter_weight(pos, after) as f32 / list.letter_weight(pos, before) as f32;
     }
-    pub(crate) fn remove(&mut self, words: &BitSet) {
-        self.values.remove(words);
+    /// Drop the words ruled out by the waiting limits. Returns how many there were.
+    pub(crate) fn apply_limits(&mut self, list: &WordList) -> u32 {
+        let before = self.values.count();
+        let mut limits = [(0, 0); MAX_SLOT_LEN];
+        let mut len = 0;
+        for pos in bits(self.waiting.into()) {
+            limits[len] = (pos, self.letter_masks[pos]);
+            len += 1;
+        }
+        limits[..len].sort_unstable_by_key(|(_, allowed)| allowed.count_ones());
+        list.intersect_letter_unions(&limits[..len], &mut self.values);
+        self.forget_limits();
+        before - self.count()
+    }
+    /// Mark the candidates as up to date with the masks.
+    fn forget_limits(&mut self) {
+        self.waiting = 0;
+        self.expected_count = self.values.count() as f32;
     }
     pub fn is_empty(&self) -> bool {
         self.count() == 0
@@ -108,6 +145,7 @@ impl PackedDomains {
             domain.values.load(&self.blocks, saved);
             let (own, rest) = masks.split_at(slot.len);
             domain.letter_masks[..slot.len].copy_from_slice(own);
+            domain.forget_limits();
             masks = rest;
         }
     }
@@ -122,12 +160,8 @@ pub struct SolverState {
     pub(crate) trail: Trail,
     /// Performance counters.
     pub stats: SolverStats,
-    // Reusable scratch buffers for propagation (avoid per-node allocation).
-    /// Bitset tracking which slots are in the propagation queue.
-    pub(crate) prop_queue_bits: Vec<u64>,
-    /// Last applied letter mask per link.
-    /// Reset each propagation call: restored neighbors may need filtering again.
-    pub(crate) last_applied_letters: Vec<u32>,
+    /// Slots to propagate from, as a bitset. Empty between propagation calls.
+    queue: Vec<u64>,
     /// Positive witnesses are revalidated against the current domain, not trailed.
     pub(crate) prop_witnesses: Vec<crate::witnesses::Witnesses>,
 }
@@ -135,13 +169,45 @@ pub struct SolverState {
 impl SolverState {
     pub fn new(domains: Vec<SlotDomain>) -> Self {
         SolverState {
+            queue: vec![0; domains.len().div_ceil(64)],
             domains,
             trail: Trail::default(),
             stats: SolverStats::default(),
-            prop_queue_bits: Vec::new(),
-            last_applied_letters: Vec::new(),
             prop_witnesses: Vec::new(),
         }
+    }
+
+    /// Allow only some letters in a cell of a slot, whose words come from `list`.
+    /// Takes effect at the next propagation. Does nothing if the slot is already
+    /// known to have no other letters there.
+    #[inline]
+    pub(crate) fn limit_letters(&mut self, list: &WordList, cell: SlotPos, allowed: u32) {
+        let SlotPos { slot_id, pos } = cell;
+        if self.domains[slot_id].letter_masks[pos] & !allowed == 0 {
+            return;
+        }
+        self.save_domain(slot_id);
+        self.domains[slot_id].limit_letters(list, pos, allowed);
+        self.enqueue(slot_id);
+    }
+
+    /// Propagate from a slot at the next propagation.
+    pub(crate) fn enqueue(&mut self, slot_id: usize) {
+        self.queue[slot_id / 64] |= 1 << (slot_id % 64);
+    }
+
+    /// Take the queued slot expected to have the fewest candidates.
+    pub(crate) fn dequeue(&mut self) -> Option<usize> {
+        let blocks = self.queue.iter().enumerate();
+        let queued = blocks.flat_map(|(i, &block)| bits(block).map(move |bit| i * 64 + bit));
+        let expected = |slot_id: &usize| self.domains[*slot_id].expected_count;
+        let slot_id = queued.min_by(|a, b| expected(a).total_cmp(&expected(b)))?;
+        self.queue[slot_id / 64] &= !(1 << (slot_id % 64));
+        Some(slot_id)
+    }
+
+    pub(crate) fn clear_queue(&mut self) {
+        self.queue.fill(0);
     }
 
     /// Save the current domain of a slot (for later restoration on backtrack).
@@ -180,6 +246,7 @@ impl SolverState {
             let domain = &mut self.domains[saved.slot_id];
             domain.values.restore(&mut trail.blocks, saved.candidates);
             domain.letter_masks = saved.letter_masks;
+            domain.forget_limits();
         }
     }
 }
@@ -278,22 +345,34 @@ mod tests {
     }
 
     #[test]
-    fn test_restrict_vs_intersect() {
+    fn limits_wait_then_apply_together() {
         let dict = test_dict();
         let list = dict.word_list(3).unwrap();
+        let mut state = SolverState::new(vec![SlotDomain::new(list.all.clone())]);
+        let cell = |pos| SlotPos { slot_id: 0, pos };
+        let (c, t) = (1 << 2, 1 << 19);
+        state.push_level();
+        state.limit_letters(list, cell(0), c);
+        state.limit_letters(list, cell(2), t);
+        let domain = &mut state.domains[0];
+        assert!(domain.expected_count < list.words.len() as f32);
+        // C?T: CAT and COT.
+        assert_eq!(domain.apply_limits(list), list.words.len() as u32 - 2);
+        assert_eq!((domain.count(), domain.expected_count), (2, 2.0));
+        assert_eq!(state.dequeue(), Some(0));
 
-        // Both should produce the same result
-        let mut d1 = SlotDomain::new(list.all.clone());
-        let mut d2 = SlotDomain::new(list.all.clone());
-        let filter = &list.letter_bits[0][2]; // words with C at position 0
+        // Already limited to these letters, so there is nothing to do.
+        state.limit_letters(list, cell(0), c | t);
+        assert_eq!(state.dequeue(), None);
 
-        d1.intersect(filter);
-        let removed = d2.restrict_letters(list, 0, 1 << 2);
-        assert_eq!(removed, list.all.count_ones() - filter.count_ones());
-        assert_eq!(d2.restrict_letters(list, 0, 1 << 2), 0);
-
-        assert_eq!(d1.count(), d2.count());
-        assert_eq!(d1.candidates().count_ones(), d2.candidates().count_ones());
+        // Backtracking also undoes limits that were never applied.
+        state.push_level();
+        state.limit_letters(list, cell(1), 1);
+        state.pop_level();
+        assert_eq!(state.domains[0].count(), 2);
+        state.pop_level();
+        assert_eq!(state.domains[0].candidates(), &list.all);
+        assert_eq!(state.domains[0].letter_masks, [ALL_LETTERS; MAX_SLOT_LEN]);
     }
     #[test]
     fn nested_sibling_wipeout_restores_candidate_iteration() {

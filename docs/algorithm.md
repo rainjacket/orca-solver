@@ -14,7 +14,7 @@ The solver works in three phases:
 
 Each slot has a **domain** -- the set of dictionary words that could still fit. When a slot's domain shrinks, Orca re-examines every crossing neighbor: for each crossing position, it computes which letters are still possible in the updated slot, then filters the neighbor's domain to only words compatible with those letters. This process repeats until no more reductions are possible (fixpoint) or a domain becomes empty (contradiction).
 
-Orca processes slots in **priority queue order**, always propagating from the slot with the smallest domain first.
+Orca processes slots in **priority queue order**, always propagating from the slot expected to have the fewest words left first.
 
 ### Key optimizations
 
@@ -23,9 +23,10 @@ Orca processes slots in **priority queue order**, always propagating from the sl
 - **Precomputed letter_bits**: For each (slot_length, position, letter), a bitset marks which words have that letter at that position. Filtering a domain to "words with letter L at position P" is a single bitwise AND.
 - **Incremental counting**: Domain sizes are maintained incrementally (tracking removed bits) rather than recomputed from scratch.
 - **Small-domain discovery**: With at most 2 candidates per 64-word block of the slot's list, discover viable letters at all crossing positions in one pass through surviving words, skipping empty 64-bit blocks. Larger domains use persistent masks and supporting-word witnesses.
-- **Persistent discovery caches**: Skip letters already ruled out; reuse a supporting word if it remains in the domain. Letter masks are restored with domain snapshots; witnesses are revalidated on every use. The separate last-applied-filter cache resets each propagation call.
-- **Grouped filter tables**: Once viable letters are known, combine at most six precomputed bitsets from the groups AEHIOU / BCGMP / DLNRST / FKVWY / JXZ / Q and fuse their union with the neighbor-domain intersection, avoiding a temporary filter.
-- **Hybrid intersection**: Apply filters through indexed nonempty blocks below 25% block occupancy, otherwise use a dense scan. This neighbor-domain choice is independent of the source-discovery cutoff.
+- **Persistent discovery caches**: Skip letters already ruled out; reuse a supporting word if it remains in the domain. Letter masks are restored with domain snapshots; witnesses are revalidated on every use.
+- **Waiting limits**: A crossing only narrows the neighbor's letter mask, or does nothing if the mask already fits. When the neighbor's turn comes, all its waiting limits are applied to its words in one pass. Until then its size is estimated from how common the remaining letters are.
+- **Grouped filter tables**: Once viable letters are known, combine at most six precomputed bitsets from the groups AEHIOU / BCGMP / DLNRST / FKVWY / JXZ / Q and fuse their union with the domain intersection, avoiding a temporary filter.
+- **Hybrid intersection**: Apply filters through indexed nonempty blocks below 25% block occupancy, otherwise use a dense scan. This choice is independent of the discovery cutoff.
 - **Exact heuristic counts**: SoCDP still counts supporting words per letter, using direct iteration up to 4 candidates per block and bitset intersection counts above that. This is separate from propagation's existence tests.
 
 See [Propagation and backtracking](propagation.md) for cache lifetimes, snapshot rules, memory costs and implementation details.
@@ -54,7 +55,7 @@ The static crossing sort can be biased per cell. If grid cells are tagged with s
 
 ## Iterative search
 
-The search uses an explicit stack rather than recursion, avoiding stack overflow on deep search trees. Forced single-letter moves are applied inline, sharing the enclosing decision's trail. Before the first candidate update attempt for a slot at a decision level, its domain and letter masks are saved together; later updates at that level reuse that snapshot. An intersection that removes nothing can therefore save a domain too. Backtracking restores the saved domains.
+The search uses an explicit stack rather than recursion, avoiding stack overflow on deep search trees. Forced single-letter moves are applied inline, sharing the enclosing decision's trail. Before a slot is first limited at a decision level, its domain and letter masks are saved together; later limits at that level reuse that snapshot. Backtracking restores the saved domains.
 
 ## Duplicate and substring constraints
 
