@@ -1,6 +1,9 @@
 //! Candidate storage. Mutations keep bits, count, and nonempty-block index together.
 use crate::bitset::{bits, BitSet};
 
+/// Bitsets to OR together, and how many of them are used.
+pub(crate) type Union<'a> = ([&'a [u64]; 6], usize);
+
 /// A word domain with an exact index of its nonzero 64-bit blocks.
 /// Cloning restores all derived metadata together with the candidate bits.
 #[derive(Debug, Clone)]
@@ -124,21 +127,6 @@ impl CandidateSet {
         debug_assert_eq!(filter.len(), self.bits.blocks().len());
         self.intersect_sources::<1>(&[filter; 6])
     }
-    /// Remove a letter's words for symmetry pruning. This infrequent operation
-    /// preserves the original dense loop, with index maintenance encapsulated.
-    pub fn remove(&mut self, words: &BitSet) {
-        debug_assert_eq!(words.blocks().len(), self.bits.blocks().len());
-        let blocks = self.bits.blocks_mut();
-        let mut removed = 0;
-        for (d, &w) in blocks.iter_mut().zip(words.blocks()) {
-            removed += (*d & w).count_ones();
-            *d &= !w;
-        }
-        if removed != 0 {
-            self.active.retain(|&i| blocks[i as usize] != 0);
-        }
-        self.count -= removed;
-    }
     #[inline]
     pub(crate) fn intersect_union(&mut self, sources: &[&[u64]; 6], count: usize) -> u32 {
         match count {
@@ -158,13 +146,38 @@ impl CandidateSet {
             _ => unreachable!(),
         }
     }
+    /// Whether at least 25% of blocks are nonempty, so that visiting all of them in
+    /// order is faster than going through the index.
+    pub(crate) fn is_dense(&self) -> bool {
+        self.active.len() >= self.bits.blocks().len().div_ceil(4)
+    }
+    /// Intersect with several unions in one pass over the nonempty blocks, leaving
+    /// each block as soon as it is empty.
+    pub(crate) fn intersect_unions(&mut self, unions: &[Union]) {
+        let blocks = self.bits.blocks_mut();
+        let mut count = 0;
+        self.active.retain(|&i| {
+            let i = i as usize;
+            let mut word = blocks[i];
+            for (sources, used) in unions {
+                word &= sources[..*used].iter().fold(0, |acc, s| acc | s[i]);
+                if word == 0 {
+                    break;
+                }
+            }
+            blocks[i] = word;
+            count += word.count_ones();
+            word != 0
+        });
+        self.count = count;
+    }
     /// Keep source count static so dense loops can be unrolled/vectorized.
-    /// Use dense traversal at >=25% nonempty blocks, indexed traversal below.
     #[inline]
     fn intersect_sources<const N: usize>(&mut self, sources: &[&[u64]; 6]) -> u32 {
+        let dense = self.is_dense();
         let blocks = self.bits.blocks_mut();
         let mut removed = 0;
-        if self.active.len() >= blocks.len().div_ceil(4) {
+        if dense {
             for (i, word) in blocks.iter_mut().enumerate() {
                 let filter = union_at::<N>(sources, i);
                 removed += (*word & !filter).count_ones();
@@ -244,8 +257,7 @@ mod tests {
                 }
                 d = root;
                 check(&d);
-                let remove = d.bits.clone();
-                d.remove(&remove);
+                d.intersect(BitSet::new(len).blocks());
                 check(&d);
                 assert_eq!(d.count(), 0);
             }

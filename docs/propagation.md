@@ -1,21 +1,42 @@
 # Propagation and backtracking
 
 Orca branches on letters at crossing cells, but AC-3 domains remain sets of whole
-words. A guess restricts the participating slots, then a smallest-domain-first
-queue propagates restrictions until a fixpoint or an empty domain. These
+words. A guess limits a cell to one letter, then a smallest-domain-first queue
+propagates the consequences until a fixpoint or an empty domain. These
 optimizations preserve branch selection, search order and exhaustive results.
 
-## Discover letters, then filter words
+## Letter masks and waiting limits
 
-For each dequeued source slot, discover the viable letters at its crossing
-positions before restricting neighboring domains:
+Each domain keeps a mask of allowed letters per position. Its words are exactly the
+ones that fit those masks, except while limits are waiting to be applied.
+
+Limiting a cell, whether from a guess, a crossing, the grid's own letters or
+symmetry breaking, only narrows the mask, marks the position as waiting and queues
+the slot. If the mask already has no other letters, there is nothing to do. When the
+slot is dequeued, all its waiting positions are applied to its words together:
+
+- Positions with the fewest letters go first.
+- While at least 25% of blocks are nonempty, positions are applied one at a time.
+- After that, up to four positions share a pass over the nonempty blocks, which
+  leaves each block as soon as it is empty.
+
+The queue takes the slot expected to have the fewest words. For a slot with waiting
+limits that is an estimate: its last count, times the share of letters kept at each
+waiting position. Letters are weighted by how common they are at that position in
+the slot's list, rounded to 4 bits. The weights are stored as four letter masks, so
+adding up any set of letters takes four bit counts. A poor estimate costs time but
+cannot change the result, since every order reaches the same fixpoint.
+
+## Discover letters
+
+For each dequeued slot, apply its waiting limits, then discover the viable letters
+at its crossing positions and limit the crossing slots to them:
 
 - **At most 2 candidates per block of the slot's list:** iterate the remaining word IDs once, accumulating
   letter masks for all crossing positions. The iterator visits indexed nonempty
   64-bit blocks, then enumerates their set bits. This path
   refreshes the stored masks but does not populate witness IDs.
-- **More than that:** check only letters in the intersection of the
-  source position's stored mask and this call's directed-arc mask. For each
+- **More than that:** check only letters in the position's mask. For each
   letter, first test whether its cached supporting word is still in the domain.
   If not, scan the domain AND the position/letter index until finding a supporting
   word, or exhaust the intersection and remove that letter from the result.
@@ -25,13 +46,6 @@ valid and every reused witness is checked, including after small-domain work.
 The separate standalone letter-discovery and exact SoCDP letter-count functions
 use **4 candidates per block**. Witnesses establish existence, not counts;
 they do not replace the exact counts needed by the branching heuristic.
-
-For the neighbor, select the precomputed sources from the
-[letter-group subset tables](#letter-group-filter-tables). Fuse their OR with the domain intersection.
-Skip all-26-letter filters and unchanged filters within the same propagation
-call. Otherwise save the domain, apply the intersection and count removed bits
-in one pass. If none were removed, skip the statistics update and enqueueing.
-There is no separate subset precheck. Filter construction has no such cutoff.
 
 ## Letter-group filter tables
 
@@ -66,35 +80,26 @@ timing and scheduling, without choosing intersection kernels or updating indexes
 
 | Operation | Choice |
 |---|---|
-| Discover crossing letters in source A | At most 2 words per block: iterate candidates through the nonempty-block index. Otherwise: witnesses and bitset support searches. |
-| Apply the filter to neighbor B | Below 25% nonempty blocks: indexed intersection. At or above 25%: dense intersection. |
+| Discover crossing letters | At most 2 words per block: iterate candidates through the nonempty-block index. Otherwise: witnesses and bitset support searches. |
+| Apply limits | Below 25% nonempty blocks: indexed intersection. At or above 25%: dense intersection. |
 
 The 25% switch applies **only to filter application**. Small-domain iteration
 always skips empty blocks. Replacement-witness searches and exact heuristic
 counts retain their existing dense-bitset implementations. Both filtering paths
-fuse source unions, AND, and removed-bit counting. Dense filtering refreshes the
+fuse source unions, AND, and bit counting. Dense filtering refreshes the
 index after a change; indexed filtering maintains it during traversal. Plain
-bitset intersection shares this kernel. Symmetry exclusion also updates metadata
-through the domain interface.
+bitset intersection shares this kernel.
 
 Negative letter bounds are facts about a domain state and must be restored.
-Witnesses are hints checked before reuse and need not be trailed. The last-applied
-arc mask records work already done on a neighbor during one propagation call.
-These remain distinct because their lifetimes differ. Saved-level markers are
-not used; existing per-level snapshot deduplication is unchanged.
+Witnesses are hints checked before reuse and need not be trailed. Saved-level
+markers are not used; existing per-level snapshot deduplication is unchanged.
 
-## Three kinds of cached information
+## Two kinds of cached information
 
 | Cache | Meaning | Lifetime and backtracking |
 |---|---|---|
-| Per-domain position mask | Conservative upper bound on viable letters; exact after discovery | Persists across propagation calls; saved and restored with its domain |
+| Per-domain position mask | Allowed letters, an upper bound on the viable ones; exact at crossings after discovery | Persists across propagation calls; saved and restored with its domain |
 | Per-directed-arc witness IDs | One supporting word per letter, or unknown | Persists across calls and backtracks; validate membership on every reuse |
-| Last applied mask per directed arc | Neighbor has already been filtered by these letters | Resets to all 26 letters every propagation call |
-
-Within one call domains only shrink, so a rejected letter cannot return and an
-unchanged filter cannot remove anything new. Across calls, restored neighbor
-domains may need the same filter applied again: a persistent discovery mask does
-**not** justify skipping that filter. This is why the last-applied cache resets.
 
 Witnesses carry only positive support. Absence is stored in the domain's mask,
 not as a persistent failure in the witness cache. No epochs, separate negative
@@ -103,11 +108,10 @@ and dictionary; new searches initialize it, while state clones copy it.
 
 ## Snapshot semantics
 
-`push_level` records a trail boundary; it does not clone all domains. Before the
-first candidate update attempt for a slot at that decision level, `save_domain`
-saves its nonempty candidate blocks, cached count and letter masks. A no-op
-intersection may therefore save a domain too. Later updates of that slot at the
-same level do not add another snapshot. `pop_level` restores all saved domains. Forced moves share their enclosing decision's trail.
+`push_level` records a trail boundary; it does not clone all domains. Before a slot
+is first limited at that decision level, `save_domain` saves its nonempty candidate
+blocks, cached count and letter masks. Later limits of that slot at the same level
+do not add another snapshot. Restoring a domain also drops its waiting limits. `pop_level` restores all saved domains. Forced moves share their enclosing decision's trail.
 
 Saved blocks go onto one stack shared by all levels, so a snapshot copies only the
 blocks still in use and does not allocate once the stack has grown. Candidates are
@@ -118,7 +122,7 @@ Refining a letter mask alone requires no new snapshot. If the slot's candidates
 changed at this level, the pre-change snapshot already preserves its parent
 mask. If they did not change, the refinement is valid for the parent domain too.
 Restoring a broader mask can cost extra discovery work but cannot remove a valid
-letter. Candidate mutations must still save the domain before modifying it.
+letter. Limits must still save the domain before narrowing its mask.
 
 The masks occupy an inline `[u32; 32]`: **128 additional bytes per current domain
 and saved domain**, without another heap allocation per snapshot. This matches
@@ -127,9 +131,9 @@ directed arc**, allocated in a reusable vector per solver state, not per snapsho
 
 ## Implementation and validation
 
-- `crates/solver/src/propagate.rs`: discovery, cutoff and last-applied arc masks.
+- `crates/solver/src/propagate.rs`: the propagation loop, discovery and cutoff.
 - `crates/solver/src/witnesses.rs`: positive support lookup and revalidation.
-- `crates/solver/src/state.rs`: domain masks and existing trail restoration.
+- `crates/solver/src/state.rs`: domain masks, waiting limits, the queue and trail restoration.
 
 These are unconditional production paths: no experimental features, runtime
 policy switches or alternate cache implementations. Tests cover nested restores,

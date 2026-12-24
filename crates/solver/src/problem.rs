@@ -42,15 +42,10 @@ impl<'a> Problem<'a> {
     /// Limit `cells` to the letters in a mask and follow the consequences. Returns
     /// false if some slot has no words left.
     pub(crate) fn restrict(&self, state: &mut SolverState, cells: &[SlotPos], mask: u32) -> bool {
-        for &SlotPos { slot_id, pos } in cells {
-            state.save_domain(slot_id);
-            state.domains[slot_id].restrict_letters(self.lists.get(slot_id), pos, mask);
-            if state.domains[slot_id].is_empty() {
-                return false;
-            }
+        for &cell in cells {
+            state.limit_letters(self.lists.get(cell.slot_id), cell, mask);
         }
-        let changed = cells.iter().map(|cell| cell.slot_id);
-        propagate(state, &self.graph, &self.lists, changed) && self.enforce_symmetry(state)
+        propagate(state, &self.graph, &self.lists) && self.enforce_symmetry(state)
     }
 
     /// Order the first pair of mirrored cells that is not tied.
@@ -89,6 +84,7 @@ mod tests {
 
     use super::*;
     use crate::search::solve_grid;
+    use crate::test_utils::open_square_dict;
 
     fn transpose(fill: &str) -> String {
         let rows: Vec<&[u8]> = fill.lines().map(str::as_bytes).collect();
@@ -100,13 +96,8 @@ mod tests {
     /// cells hold the same letter.
     #[test]
     fn symmetry_breaking_finds_one_of_each_mirrored_pair() {
-        // A third of all three-letter words over A-E, so ties are common.
-        let letter = |i: usize| (b'A' + (i % 5) as u8) as char;
-        let words = (0..125).filter(|i| i % 3 == 0);
-        let text: String = words
-            .map(|i| format!("{}{}{};50\n", letter(i / 25), letter(i / 5), letter(i)))
-            .collect();
-        let dict = Dictionary::parse(&text).unwrap();
+        // Ties are common with this few letters.
+        let dict = open_square_dict();
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let fills = |symmetry_break_cells| -> HashSet<String> {
             let config = SearchConfig {
