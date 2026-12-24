@@ -354,13 +354,16 @@ fn remove_letters_from_domain(
 ///
 /// Fixpoint loop: prune letters from A that exceed max(possible_B),
 /// prune letters from B below min(possible_A), then propagate and repeat.
+///
+/// Returns whether the cells are now tied, both limited to the same single letter,
+/// or `None` if some slot has no words left.
 pub(crate) fn enforce_cell_symmetry(
     state: &mut SolverState,
     graph: &ConstraintGraph,
     lists: &WordLists,
     cell_a: SlotPos,
     cell_b: SlotPos,
-) -> bool {
+) -> Option<bool> {
     loop {
         let list_a = lists.get(cell_a.slot_id);
         let list_b = lists.get(cell_b.slot_id);
@@ -371,7 +374,7 @@ pub(crate) fn enforce_cell_symmetry(
             compute_possible_letters_at(&state.domains[cell_b.slot_id], list_b, cell_b.pos);
 
         if possible_a == 0 || possible_b == 0 {
-            return false;
+            return None;
         }
 
         // max_b = index of highest viable letter in possible_b (0=A, 25=Z)
@@ -388,20 +391,20 @@ pub(crate) fn enforce_cell_symmetry(
         let removed_b = possible_b & !allowed_b;
 
         if removed_a == 0 && removed_b == 0 {
-            return true;
+            return Some(possible_a == possible_b && possible_a.is_power_of_two());
         }
 
         let mut changed_slots = Vec::new();
 
         if removed_a != 0 {
             if !remove_letters_from_domain(state, cell_a.slot_id, cell_a.pos, list_a, removed_a) {
-                return false;
+                return None;
             }
             changed_slots.push(cell_a.slot_id);
         }
         if removed_b != 0 {
             if !remove_letters_from_domain(state, cell_b.slot_id, cell_b.pos, list_b, removed_b) {
-                return false;
+                return None;
             }
             if !changed_slots.contains(&cell_b.slot_id) {
                 changed_slots.push(cell_b.slot_id);
@@ -410,7 +413,7 @@ pub(crate) fn enforce_cell_symmetry(
 
         // Propagate from changed slots
         if !propagate(state, graph, lists, changed_slots) {
-            return false;
+            return None;
         }
         // Loop back to re-check: propagation may have further restricted domains
     }
@@ -556,7 +559,7 @@ mod tests {
 
         state.push_level();
         let result = enforce_cell_symmetry(&mut state, &graph, &lists, cell_a, cell_b);
-        assert!(result, "Symmetry enforcement should succeed");
+        assert!(result.is_some(), "Symmetry enforcement should succeed");
 
         let count_after: u32 = state.domains.iter().map(|d| d.count()).sum();
         assert!(

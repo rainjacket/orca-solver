@@ -23,6 +23,7 @@ pub struct SearchConfig {
     /// Report progress every N nodes (0 = no progress reporting).
     pub progress_interval: u64,
     /// Symmetry breaking: enforce letter(cell_a) ≤ letter(cell_b) during propagation.
+    /// If they are equal, the next cell of cell_a's slot and its mirror image decide.
     ///
     /// Sound only when the two cells are a diagonal mirror pair on a grid whose
     /// transpose is fill-equivalent (see `Grid::has_diagonal_symmetry`); with

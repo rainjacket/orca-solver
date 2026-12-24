@@ -75,4 +75,4 @@ Within each thread, a **mid-search split** mechanism handles load imbalance: if 
 
 ## Symmetry breaking
 
-Grids with diagonal symmetry (where transposing rows and columns produces an equivalent grid) can yield pairs of transpose-equivalent fills. Orca prunes these by enforcing `letter(cell_a) <= letter(cell_b)` for a pair of diagonally-mirrored cells, roughly halving the search space (fills whose letters agree at the chosen cell pair are not deduplicated). This is integrated into the AC-3 fixpoint loop.
+Grids with diagonal symmetry (where transposing rows and columns produces an equivalent grid) can yield pairs of transpose-equivalent fills. Orca prunes these by enforcing `letter(cell_a) <= letter(cell_b)` for a pair of diagonally-mirrored cells, roughly halving the search space. If the two letters are equal, the same rule applies to the next cell of the first cell's slot and its mirror image, and so on. This is integrated into the AC-3 fixpoint loop.
