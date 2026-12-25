@@ -2317,7 +2317,7 @@ var animData = { anim15: renderAnimGrid('anim15',
     <strong>Small domain carve-out.</strong> When few candidates remain (at most two per 64-bit chunk of the full bitset, on average), Orca scans A&rsquo;s remaining words, skipping empty chunks, to discover letters at all crossing positions in one pass. Fuller domains use bitset support checks, skipping letters previously ruled out.
 </li>
 <li>
-    <strong>Remembering supporting words.</strong> For each possible crossing letter, Orca remembers one word that supports it. If that word is still in the domain, the letter is still possible; we can skip the full bitset validation. These witnesses safely survive backtracking because we always check that the word remains present.
+    <strong>Remembering where support was found.</strong> For each possible crossing letter, Orca remembers which 64-bit chunk last held a word with that letter. Next time, it rechecks that chunk first.
 </li>
 </ul>
 

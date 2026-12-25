@@ -54,7 +54,7 @@ impl<'d> WordLists<'d> {
             domain.renumber(&new);
             *list = Cow::Owned(new);
         }
-        // Cached supporting words are ids in the old lists.
+        // Witnesses are blocks of the old lists.
         state.prop_witnesses.clear();
     }
 }
