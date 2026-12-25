@@ -1,6 +1,4 @@
-//! Dictionary loading and indexing. Words are grouped by length into
-//! [`WordList`]s with precomputed `letter_bits[position][letter]` bitset
-//! indexes for O(1) candidate filtering during constraint propagation.
+//! Dictionaries, and word lists indexed for fast filtering by letter.
 
 use crate::bitset::BitSet;
 use crate::domain::CandidateSet;
@@ -11,7 +9,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-/// Letters whose unions are precomputed together: every subset of each group.
+/// Letter groups for filtering. For every subset of a group, the words with one of its
+/// letters are precomputed, so a filter combines at most one bitset per group.
 const UNION_GROUPS: [&[usize]; 6] = [
     &[0, 4, 7, 8, 14, 20],    // AEHIOU
     &[1, 2, 6, 12, 15],       // BCGMP
@@ -21,10 +20,10 @@ const UNION_GROUPS: [&[usize]; 6] = [
     &[16],                    // Q
 ];
 
-/// Where to find a letter mask's subset of each group in a union table, derived from
+/// How to find a letter mask's subset of each group in a union table. Derived from
 /// `UNION_GROUPS` at compile time.
 struct UnionLayout {
-    /// The mask rearranged so that each group's letters are adjacent, looked up nine
+    /// Rearranges a mask so that each group's letters are adjacent. Looked up nine
     /// letters at a time.
     regrouped: [[u32; 512]; 3],
     /// Each group's first bit in a rearranged mask.
@@ -66,24 +65,22 @@ const fn union_layout() -> UnionLayout {
 }
 static UNION_LAYOUT: UnionLayout = union_layout();
 
-/// Words are read this many letters at a time.
+/// How many letters of a word are read at a time.
 const READ_WIDTH: usize = 8;
 
 /// Bits in a rounded letter frequency. See [`WordList::letter_weight`].
 const WEIGHT_BITS: usize = 4;
 
-/// All words of a given length, with precomputed bitset indexes for fast filtering.
+/// Words of one length, indexed by letter. A word's id is its position in the list.
 #[derive(Debug, Clone)]
 pub struct WordList {
-    /// Immutable letter-group union tables, allocated only at positions used by filtering.
-    /// Clones and concurrent searches share each position's one-time initialization.
+    /// A union table for each position, built when first needed and shared by clones.
+    /// See [`WordList::union_table`].
     unions: Arc<[OnceLock<Box<[u64]>>]>,
-    /// All words of this length, indexed by word_id.
     pub words: Vec<String>,
-    /// `letter_bits[position][letter]` -> bitset of word_ids that have `letter` at `position`.
-    /// Position is 0-indexed, letter is 0-25 (A-Z).
+    /// `letter_bits[position][letter]`: the words with that letter (0-25) there.
     pub letter_bits: Vec<[BitSet; 26]>,
-    /// All-ones bitset (starting domain for a slot of this length).
+    /// The ids of all words.
     pub all: BitSet,
     /// The letters (0-25) of every word, each padded to a multiple of `READ_WIDTH`.
     padded_letters: Vec<u8>,
@@ -92,7 +89,7 @@ pub struct WordList {
 }
 
 impl WordList {
-    /// Index `words`, all of length `len`. Word ids follow their order.
+    /// Index `words`, which must all have length `len`.
     pub fn new(len: usize, words: Vec<String>) -> Self {
         let num_words = words.len();
         let mut letter_bits: Vec<[BitSet; 26]> = (0..len)
@@ -124,7 +121,7 @@ impl WordList {
         WordList::new(self.word_len(), words.collect())
     }
 
-    /// Word length for this list.
+    /// The length of every word in this list.
     pub fn word_len(&self) -> usize {
         self.letter_bits.len()
     }
@@ -136,8 +133,8 @@ impl WordList {
         &self.padded_letters[word_id * stride..][..self.word_len()]
     }
 
-    /// The letters that some words have at each position, as masks. Positions past the
-    /// end of the words are unspecified.
+    /// For each position, a mask of the letters that `words` have there. Positions past
+    /// the end of the words are unspecified.
     #[inline]
     pub fn letters_used(&self, words: &CandidateSet) -> [u32; MAX_SLOT_LEN] {
         match self.word_len().div_ceil(READ_WIDTH) {
@@ -149,7 +146,8 @@ impl WordList {
         }
     }
 
-    /// A fixed width lets every word be read with the same few vector instructions.
+    /// `letters_used` for words padded to `WIDTH` letters. Fixing the width at compile
+    /// time lets the loop be vectorized.
     fn read_letters<const WIDTH: usize>(&self, words: &CandidateSet) -> [u32; MAX_SLOT_LEN] {
         let mut used = [0; WIDTH];
         words.iter().for_each(|id| {
@@ -174,8 +172,8 @@ impl WordList {
     }
 
     /// Roughly how common the letters in a mask are at `pos`, for comparing masks at
-    /// the same position. Each letter's share of the list is rounded to a few bits,
-    /// stored so that adding up any set of letters takes one bit count per bit.
+    /// the same position. Each letter's weight is rounded to `WEIGHT_BITS` bits, stored
+    /// so that adding up any set of letters takes one bit count per bit.
     #[inline]
     pub fn letter_weight(&self, pos: usize, letters: u32) -> u32 {
         let bits = self.weight_bits[pos].iter().enumerate();
@@ -183,8 +181,8 @@ impl WordList {
             .sum()
     }
 
-    /// Bitsets whose union is the words with an `allowed` letter at `pos`: at most one
-    /// per letter group. Returns how many. A single letter needs no union table.
+    /// Collect bitsets whose union is the words with an `allowed` letter at `pos`, at
+    /// most one per letter group. Returns how many there are.
     #[inline]
     fn letter_sources<'a>(
         &'a self,
@@ -214,13 +212,14 @@ impl WordList {
         count
     }
 
-    /// For every subset of every letter group, the words with one of its letters at `pos`.
+    /// For every subset of every letter group, a row with the words that have one of its
+    /// letters at `pos`.
     fn union_table(&self, pos: usize) -> Box<[u64]> {
         let width = self.all.blocks().len();
         let mut table = vec![0; UNION_LAYOUT.num_rows * width];
         for (letters, first_row) in UNION_GROUPS.iter().zip(UNION_LAYOUT.rows) {
             for subset in 1usize..1 << letters.len() {
-                // One letter more than a subset that is already done.
+                // Add one letter to a smaller subset, whose row is already done.
                 let (done, rest) = table.split_at_mut((first_row + subset) * width);
                 let smaller = &done[(first_row + (subset & (subset - 1))) * width..];
                 let letter = letters[subset.trailing_zeros() as usize];
@@ -233,8 +232,8 @@ impl WordList {
         table.into_boxed_slice()
     }
 
-    /// The words that fit a pattern: a mask of allowed letters per position, or `None`
-    /// where any letter will do.
+    /// The words that fit a pattern: a mask of the allowed letters for each position, or
+    /// `None` where any letter will do.
     pub fn candidates(&self, pattern: &[Option<u32>]) -> CandidateSet {
         debug_assert_eq!(pattern.len(), self.word_len());
         let mut words = CandidateSet::new(self.all.clone());
@@ -247,8 +246,9 @@ impl WordList {
     }
 }
 
-/// The bits of each letter's weight at one position: its word count scaled so the most
-/// common letter gets the largest weight. No letter gets 0.
+/// Weigh the letters at one position by how many words have them. The most common letter
+/// gets the largest weight, and none gets 0. Returns, for each bit of a weight, a mask of
+/// the letters that have it.
 fn weight_bits(letter_bits: &[BitSet; 26]) -> [u32; WEIGHT_BITS] {
     const MAX: u32 = (1 << WEIGHT_BITS) - 1;
     let counts = letter_bits.each_ref().map(BitSet::count_ones);
@@ -271,7 +271,7 @@ enum LineIssue {
     Unusable(String),
 }
 
-/// Parse each line of a `.dict` file, leaving out blank lines and `#` comments.
+/// Parse each line of a `.dict` file, except blank lines and `#` comments.
 fn parse_lines(content: &str) -> impl Iterator<Item = std::result::Result<String, LineIssue>> + '_ {
     let lines = content.lines().map(str::trim).zip(1..);
     lines
@@ -307,27 +307,24 @@ fn read(path: &Path) -> Result<String> {
         .with_context(|| format!("Failed to read dictionary file: {}", path.display()))
 }
 
-/// The complete dictionary, organized by word length.
+/// A dictionary, as one word list per length.
 #[derive(Debug, Clone)]
 pub struct Dictionary {
-    /// Word lists indexed by word length. `lists[len]` is `Some(list)` if
-    /// the dictionary has words of that length, `None` otherwise.
-    /// Uses Vec for O(1) lookup (word lengths are small integers, typically 3-21).
+    /// `lists[len]`: the words of that length, if there are any.
     lists: Vec<Option<WordList>>,
 }
 
 impl Dictionary {
-    /// Load a dictionary from a `.dict` file (format: `WORD;SCORE\n`).
-    /// Words are uppercased, deduplicated, and grouped by length.
+    /// Load a `.dict` file. See [`Dictionary::parse`].
     pub fn load(path: &Path) -> Result<Self> {
         Self::parse(&read(path)?)
     }
 
-    /// Parse dictionary content from a string.
+    /// Parse the text of a `.dict` file, with one `WORD;SCORE` per line. Blank lines and
+    /// lines starting with `#` are ignored.
     ///
-    /// Lines are `WORD;SCORE`; `#` comment lines are allowed. Words are
-    /// uppercased; entries containing non-letters or shorter than 3 letters
-    /// are silently skipped. A missing or malformed score is an error.
+    /// Words are uppercased. Repeats, words shorter than 3 letters and words with other
+    /// characters are skipped. Scores must be whole numbers but are not used.
     pub fn parse(content: &str) -> Result<Self> {
         let mut words = BTreeSet::new();
         for line in parse_lines(content) {
@@ -338,7 +335,6 @@ impl Dictionary {
             }
         }
 
-        // Words arrive in alphabetical order, so each list is sorted too.
         let mut by_length: Vec<Vec<String>> = Vec::new();
         for word in words {
             if by_length.len() <= word.len() {
@@ -354,19 +350,19 @@ impl Dictionary {
         })
     }
 
-    /// Get the list for a given word length, if any.
+    /// The words of a given length, if there are any.
     #[inline]
     pub fn word_list(&self, len: usize) -> Option<&WordList> {
         self.lists.get(len)?.as_ref()
     }
 
-    /// Get all available word lengths.
+    /// The lengths that have words, shortest first.
     pub fn lengths(&self) -> Vec<usize> {
         let has_words = |&len: &usize| self.lists[len].is_some();
         (0..self.lists.len()).filter(has_words).collect()
     }
 
-    /// Total number of unique words in the dictionary.
+    /// How many words there are of all lengths.
     pub fn total_words(&self) -> usize {
         self.lists
             .iter()
@@ -375,7 +371,8 @@ impl Dictionary {
             .sum()
     }
 
-    /// Validate dictionary format, returning one issue per problem line.
+    /// Check a `.dict` file. Returns a description of each line that gives no word,
+    /// including those that loading would skip.
     pub fn validate(path: &Path) -> Result<Vec<String>> {
         let issue = |line: std::result::Result<String, LineIssue>| match line {
             Ok(_) => None,
@@ -424,7 +421,6 @@ mod tests {
         assert_eq!(dict.word_list(5).unwrap().words.len(), 2); // HELLO, WORLD
     }
 
-    /// Helper to create a single-letter mask from a letter byte.
     fn letter_mask(letter: u8) -> u32 {
         1u32 << (letter - b'A')
     }
@@ -441,7 +437,7 @@ mod tests {
     fn test_candidates_first_letter() {
         let dict = Dictionary::parse(test_dict()).unwrap();
         let list = dict.word_list(3).unwrap();
-        // Words starting with C: CAT, CAR
+        // CAR, CAT
         let pattern = vec![Some(letter_mask(b'C')), None, None];
         assert_eq!(list.candidates(&pattern).count(), 2);
     }
@@ -450,7 +446,6 @@ mod tests {
     fn test_candidates_no_match() {
         let dict = Dictionary::parse(test_dict()).unwrap();
         let list = dict.word_list(3).unwrap();
-        // No 3-letter word starts with Z
         let pattern = vec![Some(letter_mask(b'Z')), None, None];
         assert_eq!(list.candidates(&pattern).count(), 0);
     }
@@ -459,7 +454,7 @@ mod tests {
     fn test_candidates_full_pattern() {
         let dict = Dictionary::parse(test_dict()).unwrap();
         let list = dict.word_list(3).unwrap();
-        // C_T -> CAT
+        // CAT
         let pattern = vec![Some(letter_mask(b'C')), None, Some(letter_mask(b'T'))];
         assert_eq!(list.candidates(&pattern).count(), 1);
     }
@@ -468,7 +463,7 @@ mod tests {
     fn test_candidates_subset_mask() {
         let dict = Dictionary::parse(test_dict()).unwrap();
         let list = dict.word_list(3).unwrap();
-        // First letter C or D: CAT, CAR, DOG
+        // CAR, CAT, DOG
         let mask = letter_mask(b'C') | letter_mask(b'D');
         let pattern = vec![Some(mask), None, None];
         assert_eq!(list.candidates(&pattern).count(), 3);
@@ -487,7 +482,6 @@ mod tests {
     fn test_sorted_alphabetically() {
         let dict = Dictionary::parse(test_dict()).unwrap();
         let list = dict.word_list(3).unwrap();
-        // Should be sorted alphabetically
         for window in list.words.windows(2) {
             assert!(
                 window[0] <= window[1],
@@ -549,7 +543,7 @@ mod union_tests {
     use super::*;
 
     fn dictionary() -> Dictionary {
-        // Multiple blocks, a partial tail, and all 26 letters represented.
+        // Three blocks, the last one partly used, with every letter.
         let text: String = (0..137)
             .map(|i| {
                 format!(

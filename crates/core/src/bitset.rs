@@ -1,14 +1,11 @@
-//! Fixed-size bitset backed by `Vec<u64>` for high-performance set operations
-//! on crossword candidate sets (~100K bits).
-//!
-//! Invariant: bits at positions >= `num_bits` in the last block are always
-//! zero. `count_ones`, iteration, and equality rely on this;
-//! `set`/`test` bounds checks are debug-only, and `blocks_mut` exposes raw
-//! blocks — callers must preserve the invariant.
+//! Bitsets and letter masks.
 
 use std::fmt;
 
-/// The core data structure for candidate filtering. See module docs.
+/// A fixed-size set of bits, stored in 64-bit blocks.
+///
+/// Any bits of the last block past `num_bits` must stay zero: counting, iteration and
+/// equality rely on it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct BitSet {
     blocks: Vec<u64>,
@@ -16,7 +13,7 @@ pub struct BitSet {
 }
 
 impl BitSet {
-    /// Create a new bitset with all bits cleared.
+    /// A bitset with no bits set.
     pub fn new(num_bits: usize) -> Self {
         let num_blocks = num_bits.div_ceil(64);
         BitSet {
@@ -25,11 +22,10 @@ impl BitSet {
         }
     }
 
-    /// Create a new bitset with all bits set.
+    /// A bitset with all bits set.
     pub fn new_all_set(num_bits: usize) -> Self {
         let num_blocks = num_bits.div_ceil(64);
         let mut blocks = vec![!0u64; num_blocks];
-        // Clear excess bits in the last block
         let excess = num_blocks * 64 - num_bits;
         if excess > 0 {
             let last = blocks.len() - 1;
@@ -38,24 +34,22 @@ impl BitSet {
         BitSet { blocks, num_bits }
     }
 
-    /// Set bit at index.
     pub fn set(&mut self, idx: usize) {
         debug_assert!(idx < self.num_bits);
         self.blocks[idx / 64] |= 1u64 << (idx % 64);
     }
 
-    /// Test whether bit at index is set.
+    /// Whether a bit is set.
     pub fn test(&self, idx: usize) -> bool {
         debug_assert!(idx < self.num_bits);
         (self.blocks[idx / 64] & (1u64 << (idx % 64))) != 0
     }
 
-    /// Count of set bits.
     pub fn count_ones(&self) -> u32 {
         self.blocks.iter().map(|b| b.count_ones()).sum()
     }
 
-    /// Iterate over indices of set bits.
+    /// Indices of the set bits, lowest first.
     #[inline]
     pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.blocks
@@ -64,12 +58,11 @@ impl BitSet {
             .flat_map(|(i, &block)| bits(block).map(move |bit| i * 64 + bit))
     }
 
-    /// Raw blocks access for low-level operations.
     pub fn blocks(&self) -> &[u64] {
         &self.blocks
     }
 
-    /// Mutable raw blocks access.
+    /// The caller must not set any bits past the end.
     pub fn blocks_mut(&mut self) -> &mut [u64] {
         &mut self.blocks
     }
@@ -99,13 +92,13 @@ pub fn bits(mut word: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// Indices (A = 0) of the letters in a 26-bit mask, in alphabetical order.
+/// The letters (0-25) in a mask, in alphabetical order.
 #[inline]
 pub fn letters(mask: u32) -> impl Iterator<Item = usize> {
     bits(mask.into())
 }
 
-/// The mask of all 26 letters.
+/// A mask of all 26 letters. In every letter mask, bit 0 is A and bit 25 is Z.
 pub const ALL_LETTERS: u32 = (1 << 26) - 1;
 
 #[cfg(test)]
@@ -171,7 +164,6 @@ mod tests {
 
     #[test]
     fn test_all_set_boundary() {
-        // Test that all_set doesn't set bits beyond len
         for len in [1, 2, 63, 64, 65, 127, 128, 129] {
             let bs = BitSet::new_all_set(len);
             assert_eq!(bs.count_ones(), len as u32, "failed for len={}", len);

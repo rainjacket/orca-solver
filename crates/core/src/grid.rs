@@ -1,5 +1,4 @@
-//! Crossword grid representation: cells, slots, and crossings.
-//! Parses `.grid` files and extracts the constraint structure needed by the solver.
+//! Crossword grids: parsing `.grid` files, and finding the slots and where they cross.
 
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
@@ -9,28 +8,26 @@ use std::path::Path;
 
 use crate::bitset::letters;
 
-/// A cell in the crossword grid.
+/// A cell of a grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cell {
-    /// Black square (blocked).
     Black,
-    /// Must be filled with a letter.
+    /// Takes any letter.
     Fill,
-    /// Wild cell: ignored by the solver (no dictionary or crossing constraints).
+    /// Needs no letter. Slots that cross here don't constrain each other.
     Wild,
-    /// Pre-filled with a specific letter (0-25 = A-Z).
+    /// Filled in from the start with a letter (0-25).
     Letter(u8),
-    /// Subset constraint: a 26-bit mask where bit 0 = A, bit 1 = B, ..., bit 25 = Z.
+    /// Takes only the letters in a mask.
     Subset(u32),
 }
 
 impl Cell {
-    /// Whether this cell participates in slots (non-black).
     pub fn is_open(&self) -> bool {
         !matches!(self, Cell::Black)
     }
 
-    /// The character shown for this cell. Subsets show as open cells.
+    /// The character for this cell in a grid. Subsets have none, so they show as `.`.
     fn to_char(self) -> char {
         match self {
             Cell::Black => '#',
@@ -40,13 +37,12 @@ impl Cell {
         }
     }
 
-    /// Whether this cell is constrained (must match a dictionary word).
+    /// Whether this cell needs a letter.
     pub fn is_constrained(&self) -> bool {
         matches!(self, Cell::Fill | Cell::Letter(_) | Cell::Subset(_))
     }
 }
 
-/// Direction of a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Across,
@@ -62,35 +58,26 @@ impl fmt::Display for Direction {
     }
 }
 
-/// A slot is a maximal run of non-black cells in a row or column.
-/// Only runs of 3+ cells become slots: shorter runs are not filled or checked.
-/// A slot's index in `Grid::slots` serves as its unique identifier.
+/// A run of 3 or more cells between black squares, across or down. Shorter runs are
+/// neither filled nor checked. A slot's id is its index in `Grid::slots`.
 #[derive(Debug, Clone)]
 pub struct Slot {
     pub direction: Direction,
-    /// (row, col) of the starting cell.
+    /// The (row, col) of the first cell.
     pub start: (usize, usize),
-    /// Length in cells.
     pub len: usize,
-    /// Cells composing this slot, as (row, col) coordinates.
+    /// The (row, col) of every cell.
     pub cells: Vec<(usize, usize)>,
-    /// Whether this slot is constrained (has at least one Fill, Letter, or Subset cell).
+    /// Whether any cell needs a letter.
     pub constrained: bool,
-    /// Check-only slot: constrained but never enumerated during search.
-    /// True for slots spanning both constrained and wild cells (tendrils into
-    /// corners). Its domain propagates like any other — an empty domain kills
-    /// the branch — but the search never assigns it a word.
+    /// Whether some cells need a letter and others are wild. Some word must still fit
+    /// such a slot, but the search doesn't pick which.
     ///
-    /// If a solution leaves a check-only slot with exactly one candidate, that
-    /// forced word is deliberately treated as part of the fill: it participates
-    /// in the duplicate-word and shared-substring checks (and can veto the
-    /// fill), and its letters are shown in the wild cells of the output. With
-    /// two or more candidates remaining, the slot is ignored by validation and
-    /// its wild cells print as `*`.
+    /// If a fill leaves only one word that fits, that word counts as part of the fill:
+    /// it is checked for repeats and shared substrings, and shown in the wild cells. If
+    /// several fit, the wild cells stay `*`.
     pub check_only: bool,
-    /// Pre-filled pattern: `Some(mask)` for constrained cells, `None` for unknowns.
-    /// Single letter: `Some(1 << letter_index)`. Subset: `Some(mask)` with multiple bits.
-    /// WILD cells are None here (unconstrained).
+    /// A mask of the letters allowed in each cell, or `None` if the grid allows any.
     pub pattern: Vec<Option<u32>>,
 }
 
@@ -121,8 +108,8 @@ impl Slot {
     }
 }
 
-/// Maximum entry length supported by the solver's position masks.
-/// Grid dimensions may be larger as long as individual entries fit this limit.
+/// The longest slot allowed. Grids may be larger if black squares keep every slot within
+/// this.
 pub const MAX_SLOT_LEN: usize = 32;
 
 /// One cell of a slot, by its position along the slot.
@@ -139,24 +126,24 @@ pub struct Crossing {
     pub b: SlotPos,
 }
 
-/// Whether a line is a grid comment (before the dimensions line).
-/// Comments are lines starting with "# " or exactly "#".
+/// Whether a line is a comment. This only applies before the dimensions line: after it,
+/// `#` is a black square.
 fn is_comment_line(line: &str) -> bool {
     line.starts_with("# ") || line == "#"
 }
 
-/// Scan tier for a cell with no `0`-`9` digit; sorts after all digit tiers.
+/// The scan tier of a cell without a digit, which comes after all others.
 pub const UNTIERED: u8 = u8::MAX;
 
-/// Parse a single grid row, handling bracket notation [AEIOU] for subset constraints.
-/// Returns the cells and a parallel per-cell scan tier (`0`-`9`, else `UNTIERED`).
+/// Parse a row into its cells and their scan tiers. `[AEI]` is a cell that takes only
+/// those letters, and a digit is an open cell with that scan tier.
 fn parse_grid_row(line: &str) -> Result<(Vec<Cell>, Vec<u8>)> {
     let mut cells = Vec::new();
     let mut tiers = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&ch) = chars.peek() {
         if ch == '[' {
-            chars.next(); // consume '['
+            chars.next();
             let mut mask = 0u32;
             loop {
                 match chars.next() {
@@ -168,17 +155,14 @@ fn parse_grid_row(line: &str) -> Result<(Vec<Cell>, Vec<u8>)> {
                     None => bail!("Unclosed bracket notation"),
                 }
             }
-            // Count distinct letters (repeats like [AA] must not defeat
-            // the single-letter normalization below).
+            // Count the mask, not the characters: [AA] is a single letter.
             let count = mask.count_ones();
             if count == 0 {
                 bail!("Empty bracket notation");
             } else if count == 1 {
-                // Single letter: normalize to Cell::Letter
                 let letter = mask.trailing_zeros() as u8;
                 cells.push(Cell::Letter(letter));
             } else if count == 26 {
-                // All letters: normalize to Cell::Fill
                 cells.push(Cell::Fill);
             } else {
                 cells.push(Cell::Subset(mask));
@@ -191,7 +175,7 @@ fn parse_grid_row(line: &str) -> Result<(Vec<Cell>, Vec<u8>)> {
                 '.' => Cell::Fill,
                 '*' => Cell::Wild,
                 'A'..='Z' => Cell::Letter(ch as u8 - b'A'),
-                '0'..='9' => Cell::Fill, // digit = empty cell with a scan tier
+                '0'..='9' => Cell::Fill,
                 _ => bail!("Invalid grid character: '{}'", ch),
             });
             tiers.push(if ch.is_ascii_digit() {
@@ -204,8 +188,7 @@ fn parse_grid_row(line: &str) -> Result<(Vec<Cell>, Vec<u8>)> {
     Ok((cells, tiers))
 }
 
-/// Returns byte ranges for each cell token in a grid data line.
-/// Single chars map to 1-byte ranges; `[...]` bracket tokens map to the full bracket range.
+/// The byte range of each cell in a row of grid text: one character, or a whole `[...]`.
 pub fn cell_ranges(line: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let bytes = line.as_bytes();
@@ -218,7 +201,7 @@ pub fn cell_ranges(line: &str) -> Vec<(usize, usize)> {
                 i += 1;
             }
             if i < bytes.len() {
-                i += 1; // consume ']'
+                i += 1;
             }
             ranges.push((start, i));
         } else {
@@ -229,8 +212,8 @@ pub fn cell_ranges(line: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Find the slots in one direction. `outer_len` and `inner_len` are the major and
-/// minor dimensions; `to_rc` maps (outer, inner) to (row, col).
+/// Find the slots in one direction, going through `outer_len` lines of `inner_len` cells.
+/// `to_rc` turns a line and a position in it into (row, col).
 fn find_slots(
     cells: &[Vec<Cell>],
     direction: Direction,
@@ -250,8 +233,8 @@ fn find_slots(
     slots
 }
 
-/// Find the cells shared by two slots, in row-major order. Crossings at wild cells
-/// constrain nothing, so they are left out.
+/// Find the cells shared by two slots, row by row. Leaves out wild cells, where crossing
+/// slots don't constrain each other.
 fn find_crossings(cells: &[Vec<Cell>], slots: &[Slot]) -> Vec<Crossing> {
     let mut by_cell: BTreeMap<(usize, usize), Vec<SlotPos>> = BTreeMap::new();
     for (slot_id, slot) in slots.iter().enumerate() {
@@ -273,7 +256,7 @@ fn find_crossings(cells: &[Vec<Cell>], slots: &[Slot]) -> Vec<Crossing> {
     crossings
 }
 
-/// The parsed crossword grid.
+/// A parsed grid.
 #[derive(Debug, Clone)]
 pub struct Grid {
     /// The text this grid was parsed from.
@@ -281,28 +264,25 @@ pub struct Grid {
     pub rows: usize,
     pub cols: usize,
     pub cells: Vec<Vec<Cell>>,
-    /// Per-cell scan tier (`0`-`9`, else `UNTIERED`), parallel to `cells`.
-    /// Crossings are scanned in ascending tier order.
+    /// The scan tier of each cell: its digit, or `UNTIERED`. The search considers lower
+    /// tiers first when choosing where to branch.
     pub scan_tier: Vec<Vec<u8>>,
     pub slots: Vec<Slot>,
     pub crossings: Vec<Crossing>,
 }
 
 impl Grid {
-    /// Load and parse a `.grid` file.
+    /// Load a `.grid` file.
     pub fn load(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read grid file: {}", path.display()))?;
         Self::parse(&content)
     }
 
-    /// Parse grid content from a string.
+    /// Parse the text of a `.grid` file.
     pub fn parse(content: &str) -> Result<Self> {
-        // Only strip comments before the dimensions line. Once we have dimensions,
-        // all non-empty lines are grid data (# is also the black square character).
         let mut all_lines = content.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
 
-        // Skip comment lines to find the dimensions line
         let dims_line = loop {
             match all_lines.next() {
                 Some(line) if is_comment_line(line) => continue,
@@ -324,15 +304,12 @@ impl Grid {
         let rows = dims[0];
         let cols = dims[1];
 
-        // Collect remaining non-empty lines as grid rows (no comment stripping)
         let lines: Vec<&str> = all_lines.collect();
 
         if lines.len() != rows {
             bail!("Expected {} rows of grid data, got {}", rows, lines.len());
         }
 
-        // Parse cells (supports bracket notation [AEIOU] for subsets and 0-9 scan
-        // tiers) into parallel cell + tier grids.
         let mut cells = Vec::with_capacity(rows);
         let mut scan_tier = Vec::with_capacity(rows);
         for (r, line) in lines.iter().enumerate() {
@@ -376,7 +353,8 @@ impl Grid {
         self.slots[cell.slot_id].cells[cell.pos]
     }
 
-    /// Format the grid with assigned words into a display string.
+    /// The grid as text, one line per row, with the assigned words filled in.
+    /// `assignments` has an entry for each slot.
     pub fn format_filled(&self, assignments: &[Option<&str>]) -> String {
         let mut display: Vec<Vec<char>> = self
             .cells
@@ -384,7 +362,6 @@ impl Grid {
             .map(|row| row.iter().map(|cell| cell.to_char()).collect())
             .collect();
 
-        // Fill in assigned words
         for (slot_id, slot) in self.slots.iter().enumerate() {
             if let Some(Some(word)) = assignments.get(slot_id) {
                 for (pos, &(r, c)) in slot.cells.iter().enumerate() {
@@ -402,10 +379,10 @@ impl Grid {
             .join("\n")
     }
 
-    /// Whether the grid equals its own transpose. Cells must match exactly: mixed
-    /// kinds (e.g. Wild vs Fill, or differing subset masks) change the constraint
-    /// structure, so a transposed fill would not be equivalent and symmetry
-    /// breaking would prune valid solutions.
+    /// Whether the grid is its own mirror image across the main diagonal, so that every
+    /// fill has a mirrored one. Mirrored cells must match exactly: if they allowed
+    /// different letters, some fills would have no mirror image, and symmetry breaking
+    /// could lose them.
     pub fn has_diagonal_symmetry(&self) -> bool {
         self.rows == self.cols
             && (0..self.rows)
@@ -413,19 +390,19 @@ impl Grid {
     }
 }
 
-/// Index of the first data line, after any comments and the dimensions line.
+/// The index of the first row in the lines of a grid, after any comments and the
+/// dimensions.
 fn find_data_start<'a>(mut lines: impl Iterator<Item = &'a str>) -> usize {
     let is_dimensions = |line: &str| !line.trim().is_empty() && !is_comment_line(line.trim());
     lines.position(is_dimensions).map_or(0, |i| i + 1)
 }
 
-/// The grid data rows of raw grid text.
+/// The lines of grid text that hold its rows.
 pub fn grid_data_lines(text: &str) -> Vec<&str> {
     text.lines().skip(find_data_start(text.lines())).collect()
 }
 
-/// Replace the cell at logical column `col` in a grid data line with `replacement`.
-/// Handles both single-char cells and `[...]` bracket tokens.
+/// Replace one cell in a row of grid text. Does nothing if there is no such column.
 fn replace_cell_in_line(line: &str, col: usize, replacement: &str) -> String {
     let ranges = cell_ranges(line);
     if col >= ranges.len() {
@@ -439,9 +416,8 @@ fn replace_cell_in_line(line: &str, col: usize, replacement: &str) -> String {
     result
 }
 
-/// Replace a cell in raw grid text with an arbitrary token (letter, bracket subset, etc.).
-///
-/// Handles variable-width cell tokens (bracket notation).
+/// Replace one cell in grid text with `token`, such as `A` or `[AEI]`. Does nothing if
+/// there is no such cell.
 pub fn set_cell_in_grid_text(grid_text: &str, row: usize, col: usize, token: &str) -> String {
     let mut lines: Vec<String> = grid_text.lines().map(|l| l.to_string()).collect();
     let data_start = find_data_start(grid_text.lines());
@@ -477,7 +453,6 @@ impl fmt::Display for Grid {
 mod tests {
     use super::*;
 
-    /// Fill letters at slot cell positions in raw grid text (test helper).
     fn fill_word_in_grid_text(grid_text: &str, cells: &[(usize, usize)], word: &str) -> String {
         let letters = cells.iter().zip(word.chars());
         letters.fold(grid_text.to_string(), |text, (&(row, col), letter)| {
@@ -491,8 +466,7 @@ mod tests {
         let grid = Grid::parse(grid_str).unwrap();
         assert_eq!(grid.rows, 5);
         assert_eq!(grid.cols, 5);
-        // 5 across + 5 down = 10 slots
-        assert_eq!(grid.slots.len(), 10);
+        assert_eq!(grid.slots.len(), 10); // 5 across + 5 down
     }
 
     #[test]
@@ -501,8 +475,7 @@ mod tests {
         let grid = Grid::parse(grid_str).unwrap();
         assert_eq!(grid.rows, 5);
         assert_eq!(grid.cols, 5);
-        // 3 across (rows 1,2,3) + 3 down (cols 1,2,3) = 6 slots
-        // Rows 0,4 and cols 0,4 have only 2-cell runs (split by blacks)
+        // Rows and columns 1 to 3. The outer ones have only 2-cell runs.
         assert_eq!(grid.slots.len(), 6);
         for slot in &grid.slots {
             assert!(slot.len >= 3);
@@ -511,8 +484,6 @@ mod tests {
 
     #[test]
     fn test_slot_extraction() {
-        // A simple 3x3 grid with no blacks: should have 2 slots (1 across, 1 down... no, 3 across + 3 down)
-        // Actually: 3 rows of 3 = 3 across slots, 3 cols of 3 = 3 down slots
         let grid_str = "3 3\n...\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert_eq!(grid.slots.len(), 6); // 3 across + 3 down
@@ -523,10 +494,8 @@ mod tests {
 
     #[test]
     fn test_slot_too_short() {
-        // 2-letter runs shouldn't become slots
         let grid_str = "3 3\n..#\n..#\n###\n";
         let grid = Grid::parse(grid_str).unwrap();
-        // Only 2-cell runs, no slots of length >= 3
         assert_eq!(grid.slots.len(), 0);
     }
 
@@ -534,7 +503,6 @@ mod tests {
     fn test_crossings() {
         let grid_str = "3 3\n...\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
-        // 3x3 grid: 9 cells, each shared by 1 across and 1 down slot = 9 crossings
         assert_eq!(grid.crossings.len(), 9);
     }
 
@@ -544,7 +512,6 @@ mod tests {
         let grid = Grid::parse(grid_str).unwrap();
         assert_eq!(grid.cells[0][0], Cell::Wild);
         assert_eq!(grid.cells[0][4], Cell::Wild);
-        // Wild cell crossings should be omitted
         for crossing in &grid.crossings {
             let (r, c) = grid.coords(crossing.a);
             assert_ne!(grid.cells[r][c], Cell::Wild);
@@ -561,7 +528,6 @@ mod tests {
 
     #[test]
     fn test_scan_tier_digits() {
-        // Digits parse to Fill cells with a tier; everything else is UNTIERED.
         let grid = Grid::parse("1 5\n0.9.#\n").unwrap();
         assert_eq!(grid.cells[0][0], Cell::Fill);
         assert_eq!(grid.cells[0][2], Cell::Fill);
@@ -581,7 +547,7 @@ mod tests {
         let grid_str = "1 5\n*...*\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert_eq!(grid.slots.len(), 1);
-        assert!(grid.slots[0].constrained); // has FILL cells
+        assert!(grid.slots[0].constrained);
     }
 
     #[test]
@@ -589,12 +555,11 @@ mod tests {
         let grid_str = "1 5\n*****\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert_eq!(grid.slots.len(), 1);
-        assert!(!grid.slots[0].constrained); // all wild = unconstrained
+        assert!(!grid.slots[0].constrained);
     }
 
     #[test]
     fn test_comments_ignored() {
-        // Comments before dimensions are stripped
         let grid_str = "# This is a comment\n# Another comment\n3 3\n...\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert_eq!(grid.rows, 3);
@@ -605,16 +570,13 @@ mod tests {
     fn test_fill_word_in_grid_text() {
         let grid_str = "3 3\n...\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
-        // Fill the first across slot (row 0, cols 0-2)
         let cells = &grid.slots[0].cells;
         let filled = fill_word_in_grid_text(grid_str, cells, "CAT");
-        // Should round-trip: the filled grid should parse and have 'C','A','T' in row 0
         let parsed = Grid::parse(&filled).unwrap();
         assert_eq!(parsed.cells[0][0], Cell::Letter(2)); // C
         assert_eq!(parsed.cells[0][1], Cell::Letter(0)); // A
         assert_eq!(parsed.cells[0][2], Cell::Letter(19)); // T
-                                                          // Other rows unchanged
-        assert_eq!(parsed.cells[1][0], Cell::Fill);
+        assert_eq!(parsed.cells[1][0], Cell::Fill); // unchanged
     }
 
     #[test]
@@ -642,7 +604,7 @@ mod tests {
     fn test_format_filled() {
         let grid_str = "3 3\n...\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
-        // Assign words to across slots (first 3 slots should be across)
+        // Across slots come first.
         let mut assignments: Vec<Option<&str>> = vec![None; grid.slots.len()];
         assignments[0] = Some("CAT");
         assignments[1] = Some("DOG");
@@ -656,7 +618,6 @@ mod tests {
 
     #[test]
     fn test_diagonal_symmetry_square() {
-        // Black cells mirror across diagonal: (0,2) and (2,0)
         let grid_str = "3 3\n..#\n...\n#..\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert!(grid.has_diagonal_symmetry());
@@ -671,7 +632,6 @@ mod tests {
 
     #[test]
     fn test_diagonal_symmetry_asymmetric() {
-        // (0,2) is black but (2,0) is open
         let grid_str = "3 3\n..#\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert!(!grid.has_diagonal_symmetry());
@@ -686,7 +646,6 @@ mod tests {
 
     #[test]
     fn test_diagonal_symmetry_matching_seeds() {
-        // Same letter at (0,1) and (1,0) — symmetric
         let grid_str = "3 3\n.A.\nA..\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert!(grid.has_diagonal_symmetry());
@@ -694,7 +653,6 @@ mod tests {
 
     #[test]
     fn test_diagonal_symmetry_mismatched_seeds() {
-        // A at (0,1) but B at (1,0) — breaks symmetry
         let grid_str = "3 3\n.A.\nB..\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert!(!grid.has_diagonal_symmetry());
@@ -702,7 +660,6 @@ mod tests {
 
     #[test]
     fn test_diagonal_symmetry_seed_vs_open() {
-        // A at (0,2) but open at (2,0) — breaks symmetry
         let grid_str = "3 3\n..A\n...\n...\n";
         let grid = Grid::parse(grid_str).unwrap();
         assert!(!grid.has_diagonal_symmetry());
@@ -710,19 +667,14 @@ mod tests {
 
     #[test]
     fn test_diagonal_symmetry_subset_masks_must_match() {
-        // [AB] mirrored against [CD]: a transposed fill can violate the
-        // masks, so the grid is not transpose-equivalent.
         let grid = Grid::parse("3 3\n.[AB].\n[CD]..\n...\n").unwrap();
         assert!(!grid.has_diagonal_symmetry());
-        // Identical masks across the diagonal are symmetric.
         let grid = Grid::parse("3 3\n.[AB].\n[AB]..\n...\n").unwrap();
         assert!(grid.has_diagonal_symmetry());
     }
 
     #[test]
     fn test_diagonal_symmetry_wild_vs_fill_incompatible() {
-        // A wild cell mirrored against a fill cell changes the constraint
-        // structure itself; the transpose is not fill-equivalent.
         let grid = Grid::parse("3 3\n..*\n...\n...\n").unwrap();
         assert!(!grid.has_diagonal_symmetry());
     }
@@ -740,13 +692,10 @@ mod tests {
 
     #[test]
     fn test_bracket_normalization() {
-        // A single letter normalizes to Letter.
         let grid = Grid::parse("1 3\n[A]..\n").unwrap();
         assert_eq!(grid.cells[0][0], Cell::Letter(0));
-        // Repeated letters count once: [AA] is still a single letter.
         let grid = Grid::parse("1 3\n[AA]..\n").unwrap();
         assert_eq!(grid.cells[0][0], Cell::Letter(0));
-        // All 26 letters normalizes to an unconstrained Fill cell.
         let all: String = ('A'..='Z').collect();
         let grid = Grid::parse(&format!("1 3\n[{}]..\n", all)).unwrap();
         assert_eq!(grid.cells[0][0], Cell::Fill);
@@ -770,13 +719,11 @@ mod tests {
 
     #[test]
     fn test_check_only_slot() {
-        // A slot spanning wild and fill cells is constrained but check-only.
         let grid = Grid::parse("1 5\n**...\n").unwrap();
         let slot = &grid.slots[0];
         assert_eq!(slot.len, 5);
         assert!(slot.constrained);
         assert!(slot.check_only);
-        // A fully open slot is enumerated normally.
         let grid = Grid::parse("1 3\n...\n").unwrap();
         assert!(grid.slots[0].constrained && !grid.slots[0].check_only);
     }

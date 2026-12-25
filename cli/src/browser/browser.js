@@ -1,4 +1,5 @@
 
+// The solution browser. The page defines SOLUTIONS, GRID_ROWS and GRID_COLS.
 (function() {
   'use strict';
 
@@ -6,6 +7,7 @@
   const PAGE_SIZE = 100;
   let page = 0;
   const solutionIds = new Map(SOLUTIONS.map((text, id) => [text, id]));
+  // 'good' or 'bad' for each marked solution, by its text. Saved by index to take less space.
   let marks = new Map();
   function validMark(mark) { return mark === 'good' || mark === 'bad'; }
   function showStorageStatus(text) {
@@ -29,7 +31,7 @@
     }
   }
 
-  // Parse grid text into flat char array
+  // The cells of a grid, row by row
   function parseChars(text) {
     const lines = text.split('\n').filter(l => l.length > 0);
     const chars = [];
@@ -39,14 +41,14 @@
     return chars;
   }
 
-  // Count fillable (non-black) cells
   function countFillable(chars) {
     let n = 0;
     for (const ch of chars) if (ch !== '#') n++;
     return n;
   }
 
-  // Group solutions by similarity (10% wildcard tolerance)
+  // Put each solution in the first group it is close enough to: at most 10% of its cells
+  // differ from the group's template. Cells where a group's solutions differ become '?'.
   function collapseAll(texts) {
     const groups = [];
     const tolerance = 0.1;
@@ -67,14 +69,12 @@
           }
         }
         if (ok && diff <= maxDiff) {
-          // Merge into group
           g.count++;
           g.members.push(text);
           for (let i = 0; i < chars.length; i++) {
             if (chars[i] !== g.template[i] && chars[i] !== '#') {
               if (!g.variants[i]) g.variants[i] = new Set();
               g.variants[i].add(chars[i]);
-              // Also add the template's original letter as a variant
               if (g.template[i] !== '?') {
                 g.variants[i].add(g.template[i]);
               }
@@ -98,10 +98,10 @@
     return groups;
   }
 
-  // Extract words of length >= minLen from a grid
+  // The runs of at least minLen letters, across and down. A '?' ends a run, so these can be
+  // parts of entries.
   function extractWords(chars, rows, cols, minLen) {
     const words = [];
-    // Across
     for (let r = 0; r < rows; r++) {
       let word = '';
       for (let c = 0; c <= cols; c++) {
@@ -114,7 +114,6 @@
         }
       }
     }
-    // Down
     for (let c = 0; c < cols; c++) {
       let word = '';
       for (let r = 0; r <= rows; r++) {
@@ -130,7 +129,6 @@
     return [...new Set(words)];
   }
 
-  // Render a solution grid as HTML
   function renderGrid(chars, rows, cols, variants) {
     let html = '<div class="solution-grid" style="grid-template-columns:repeat(' + cols + ',24px);grid-template-rows:repeat(' + rows + ',24px)">';
     for (let i = 0; i < chars.length; i++) {
@@ -149,7 +147,7 @@
     return html;
   }
 
-  // Get mark for a group (check first member)
+  // The mark of the first solution in a group that has one
   function getGroupMark(g) {
     for (const m of g.members) {
       const v = marks.get(m);
@@ -159,9 +157,9 @@
     return null;
   }
 
-  // Render everything
+  // Draw the summary and the current page of groups
   function renderAll(groups) {
-    // Sort: good first, unmarked middle, bad last
+    // Good first, then unmarked, then bad
     groups.sort((a, b) => {
       const ma = getGroupMark(a);
       const mb = getGroupMark(b);
@@ -169,7 +167,6 @@
       return tier(ma) - tier(mb);
     });
 
-    // Summary
     let kept = 0, skipped = 0;
     for (const g of groups) {
       const m = getGroupMark(g);
@@ -182,7 +179,6 @@
       totalSolutions + ' solutions in ' + groups.length + ' groups (' +
       kept + ' kept, ' + skipped + ' skipped, ' + unclassified + ' unclassified)';
 
-    // Groups
     const container = document.getElementById('groups');
     container.innerHTML = '';
     const pages = Math.max(1, Math.ceil(groups.length / PAGE_SIZE));
@@ -222,7 +218,6 @@
     }
   }
 
-  // Group and render
   const groups = collapseAll(SOLUTIONS);
   renderAll(groups);
   document.getElementById('prev-page').addEventListener('click', () => {
@@ -232,7 +227,7 @@
     if ((page + 1) * PAGE_SIZE < groups.length) { page++; renderAll(groups); }
   });
   document.getElementById('export-marks').addEventListener('click', () => {
-    // Export by grid text so marks remain portable across differently ordered files.
+    // By grid text, so that they can be imported where the solutions are in another order
     const blob = new Blob([JSON.stringify([...marks])], {type: 'application/json'});
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -256,7 +251,6 @@
     event.target.value = '';
   });
 
-  // Mark button delegation
   document.getElementById('groups').addEventListener('click', function(e) {
     const btn = e.target.closest('.sg-mark-btn');
     if (!btn) return;
@@ -265,10 +259,9 @@
     const g = groups[gi];
     const currentMark = getGroupMark(g);
 
-    // Toggle: clicking same mark again clears it
+    // Clicking the current mark again clears it
     const newMark = currentMark === action ? null : action;
 
-    // Apply to all members
     for (const m of g.members) {
       if (newMark) marks.set(m, newMark);
       else marks.delete(m);

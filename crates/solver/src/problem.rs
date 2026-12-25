@@ -9,6 +9,7 @@ use crate::search::{resolve_cell, SearchConfig};
 use crate::state::SolverState;
 use crate::word_lists::WordLists;
 
+/// A grid to fill, with everything the search looks up.
 pub(crate) struct Problem<'a> {
     pub(crate) grid: &'a Grid,
     pub(crate) config: &'a SearchConfig,
@@ -19,8 +20,8 @@ pub(crate) struct Problem<'a> {
 }
 
 impl<'a> Problem<'a> {
-    /// Set up a search and rule out what the grid alone excludes. Returns `None` if
-    /// that leaves no solutions.
+    /// Set up a search and propagate from the given grid. Returns `None` if some slot has
+    /// no words left.
     pub(crate) fn new(
         grid: &'a Grid,
         dict: &'a Dictionary,
@@ -47,7 +48,8 @@ impl<'a> Problem<'a> {
         propagate(state, &self.graph, &self.lists) && self.enforce_symmetry(state)
     }
 
-    /// Order the first pair of mirrored cells that is not tied.
+    /// Enforce the order of the first pair of mirrored cells that is not tied. Returns
+    /// false if some slot has no words left.
     fn enforce_symmetry(&self, state: &mut SolverState) -> bool {
         for &(a, b) in &self.symmetry_pairs {
             match enforce_cell_symmetry(state, &self.graph, &self.lists, a, b) {

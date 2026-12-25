@@ -1,4 +1,5 @@
-// Run with node --test cli/tests/browser.test.js. No browser dependencies.
+// Tests the solution browser without a real browser.
+// Run with node --test cli/tests/browser.test.js.
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -17,7 +18,7 @@ function browser({saved=null, failStorage=false} = {}) {
     return elements.get(id);
   }
   let stored = saved;
-  // Pairwise-distant grids produce >100 groups without an expensive random fixture.
+  // These grids are too different to be grouped, so they fill more than one page.
   const solutions = Array.from({length:130}, (_, n) => {
     const a = String.fromCharCode(65 + Math.floor(n / 26));
     const b = String.fromCharCode(65 + n % 26);

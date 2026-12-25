@@ -1,4 +1,4 @@
-//! Shared test utilities for the solver crate.
+//! Dictionaries and setup shared by tests.
 
 use orca_core::dict::Dictionary;
 use orca_core::grid::Grid;
@@ -25,6 +25,8 @@ pub fn open_square_dict() -> Dictionary {
     dictionary_of(5, (0..125).step_by(3))
 }
 
+/// The three-letter words with the given positions in alphabetical order, over the first
+/// `letters` letters.
 fn dictionary_of(letters: usize, numbers: impl Iterator<Item = usize>) -> Dictionary {
     let letter = |i: usize| (b'A' + (i % letters) as u8) as char;
     let word = |i| [i / letters / letters, i / letters, i].map(letter);

@@ -1,8 +1,4 @@
-//! Integration test: mid-search splitting preserves the solution set.
-//!
-//! Runs in CI on the committed fixtures (`dictionaries/test_small.dict` and
-//! `grids/small_3x3.grid`), using the deterministic `split_after_nodes`
-//! trigger instead of a wall-clock timeout.
+//! Checks that a search that splits still finds every solution.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -22,14 +18,11 @@ fn mid_search_split_preserves_solution_set() {
         ..SearchConfig::default()
     };
 
-    // Baseline: exhaustive search without splitting.
     let (solutions, baseline) = solve_grid(&grid, &dict, &quiet);
     assert!(baseline.exhausted);
     let baseline_set: HashSet<String> = solutions.into_iter().map(|s| s.grid_text).collect();
     assert_eq!(baseline_set.len(), 4, "fixture has 4 known solutions");
 
-    // Split almost immediately: the parent finishes only its current path and
-    // emits the rest of the tree as sub-partitions.
     let split_config = SearchConfig {
         split_after_nodes: 2,
         ..quiet.clone()
@@ -40,8 +33,6 @@ fn mid_search_split_preserves_solution_set() {
         "split must fire and produce sub-partitions"
     );
 
-    // The parent's solutions plus every sub-partition's solutions must equal
-    // the baseline set exactly.
     let mut combined: HashSet<String> = solutions.into_iter().map(|s| s.grid_text).collect();
     for sp in &split.sub_partitions {
         let sp_grid = Grid::parse(&sp.grid_text).expect("parse sub-partition");

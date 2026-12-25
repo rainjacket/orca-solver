@@ -1,8 +1,9 @@
-//! The Orca search engine: AC-3 constraint propagation with cell-level
-//! branching, exhaustive by construction, plus partition generation and
-//! shared-queue parallel search. Entry points: [`solve_grid`] and
-//! [`solve_parallel`], and their `_streaming` versions for searches with many
-//! solutions.
+//! The Orca solver: finds every fill of a grid by trying letters one cell at a time and
+//! propagating the consequences.
+//!
+//! Start with [`solve_grid`] or [`solve_parallel`], or their `_streaming` versions if
+//! there may be many solutions. [`generate_partitions`] divides a search into parts that
+//! can run separately.
 
 mod branch;
 mod constraint;

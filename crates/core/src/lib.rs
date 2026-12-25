@@ -1,6 +1,5 @@
-//! Core data structures for the Orca crossword filler: bitset candidate
-//! sets, the scored dictionary, and the parsed grid with its slots and
-//! crossings.
+//! Core data structures for the Orca crossword filler: grids, dictionaries, and sets
+//! of candidate words.
 
 pub mod bitset;
 pub mod dict;
