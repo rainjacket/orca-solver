@@ -439,14 +439,6 @@ fn replace_cell_in_line(line: &str, col: usize, replacement: &str) -> String {
     result
 }
 
-/// Set a single letter at a grid cell position in raw grid text.
-///
-/// Used for letter-level seeding during partition sub-splitting.
-/// Handles variable-width cell tokens (bracket notation).
-pub fn set_letter_in_grid_text(grid_text: &str, row: usize, col: usize, letter: char) -> String {
-    set_cell_in_grid_text(grid_text, row, col, &letter.to_string())
-}
-
 /// Replace a cell in raw grid text with an arbitrary token (letter, bracket subset, etc.).
 ///
 /// Handles variable-width cell tokens (bracket notation).
@@ -487,21 +479,10 @@ mod tests {
 
     /// Fill letters at slot cell positions in raw grid text (test helper).
     fn fill_word_in_grid_text(grid_text: &str, cells: &[(usize, usize)], word: &str) -> String {
-        let mut lines: Vec<String> = grid_text.lines().map(|l| l.to_string()).collect();
-        let data_start = find_data_start(grid_text.lines());
-
-        let word_bytes = word.as_bytes();
-        for (pos, &(row, col)) in cells.iter().enumerate() {
-            if pos < word_bytes.len() {
-                let line_idx = data_start + row;
-                if line_idx < lines.len() {
-                    let ch = word_bytes[pos] as char;
-                    lines[line_idx] = replace_cell_in_line(&lines[line_idx], col, &ch.to_string());
-                }
-            }
-        }
-
-        lines.join("\n")
+        let letters = cells.iter().zip(word.chars());
+        letters.fold(grid_text.to_string(), |text, (&(row, col), letter)| {
+            set_cell_in_grid_text(&text, row, col, &letter.to_string())
+        })
     }
 
     #[test]
@@ -649,9 +630,9 @@ mod tests {
     }
 
     #[test]
-    fn test_set_letter_in_grid_text() {
+    fn test_set_cell_in_grid_text() {
         let grid_str = "3 3\n...\n...\n...\n";
-        let filled = super::set_letter_in_grid_text(grid_str, 1, 1, 'X');
+        let filled = set_cell_in_grid_text(grid_str, 1, 1, "X");
         let parsed = Grid::parse(&filled).unwrap();
         assert_eq!(parsed.cells[1][1], Cell::Letter(23)); // X
         assert_eq!(parsed.cells[0][0], Cell::Fill); // unchanged

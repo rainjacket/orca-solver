@@ -11,10 +11,3 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-
-[dev-dependencies]
-criterion.workspace = true
-
-[[bench]]
-name = "bitset_bench"
-harness = false

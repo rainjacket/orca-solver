@@ -1,16 +1,15 @@
 //! Fixed-size bitset backed by `Vec<u64>` for high-performance set operations
-//! on crossword candidate sets (~100K bits). The hot path (`and_with`)
-//! auto-vectorizes on both aarch64 and x86-64.
+//! on crossword candidate sets (~100K bits).
 //!
 //! Invariant: bits at positions >= `num_bits` in the last block are always
-//! zero. `count_ones`, `is_empty`, iteration, and equality rely on this;
+//! zero. `count_ones`, iteration, and equality rely on this;
 //! `set`/`test` bounds checks are debug-only, and `blocks_mut` exposes raw
 //! blocks — callers must preserve the invariant.
 
 use std::fmt;
 
 /// The core data structure for candidate filtering. See module docs.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BitSet {
     blocks: Vec<u64>,
     num_bits: usize,
@@ -39,11 +38,6 @@ impl BitSet {
         BitSet { blocks, num_bits }
     }
 
-    /// Capacity in bits (not the number of set bits; see `count_ones`).
-    pub fn num_bits(&self) -> usize {
-        self.num_bits
-    }
-
     /// Set bit at index.
     pub fn set(&mut self, idx: usize) {
         debug_assert!(idx < self.num_bits);
@@ -56,28 +50,9 @@ impl BitSet {
         (self.blocks[idx / 64] & (1u64 << (idx % 64))) != 0
     }
 
-    /// Returns true if no bits are set. (Named `is_clear` because `is_empty`
-    /// alongside a capacity accessor would suggest zero capacity.)
-    pub fn is_clear(&self) -> bool {
-        self.blocks.iter().all(|&b| b == 0)
-    }
-
     /// Count of set bits.
     pub fn count_ones(&self) -> u32 {
         self.blocks.iter().map(|b| b.count_ones()).sum()
-    }
-
-    /// In-place AND with another bitset — the solver's hot path.
-    /// Returns `true` if any bit remains set afterwards.
-    #[inline]
-    pub fn and_with(&mut self, other: &BitSet) -> bool {
-        debug_assert_eq!(self.blocks.len(), other.blocks.len());
-        let mut any_set = 0u64;
-        for (a, &b) in self.blocks.iter_mut().zip(other.blocks.iter()) {
-            *a &= b;
-            any_set |= *a;
-        }
-        any_set != 0
     }
 
     /// Iterate over indices of set bits.
@@ -87,16 +62,6 @@ impl BitSet {
             .iter()
             .enumerate()
             .flat_map(|(i, &block)| bits(block).map(move |bit| i * 64 + bit))
-    }
-
-    /// Return the index of the first set bit, or None.
-    pub fn first_one(&self) -> Option<usize> {
-        for (i, &block) in self.blocks.iter().enumerate() {
-            if block != 0 {
-                return Some(i * 64 + block.trailing_zeros() as usize);
-            }
-        }
-        None
     }
 
     /// Raw blocks access for low-level operations.
@@ -120,14 +85,6 @@ impl fmt::Debug for BitSet {
         )
     }
 }
-
-impl PartialEq for BitSet {
-    fn eq(&self, other: &Self) -> bool {
-        self.num_bits == other.num_bits && self.blocks == other.blocks
-    }
-}
-
-impl Eq for BitSet {}
 
 /// Indices of the set bits of `word`, lowest first.
 #[inline]
@@ -158,15 +115,12 @@ mod tests {
     #[test]
     fn test_new_empty() {
         let bs = BitSet::new(100);
-        assert!(bs.is_clear());
         assert_eq!(bs.count_ones(), 0);
-        assert_eq!(bs.num_bits(), 100);
     }
 
     #[test]
     fn test_new_all_set() {
         let bs = BitSet::new_all_set(100);
-        assert!(!bs.is_clear());
         assert_eq!(bs.count_ones(), 100);
     }
 
@@ -196,38 +150,6 @@ mod tests {
     }
 
     #[test]
-    fn test_and_with() {
-        let mut a = BitSet::new(128);
-        let mut b = BitSet::new(128);
-        a.set(10);
-        a.set(50);
-        a.set(100);
-        b.set(50);
-        b.set(100);
-        b.set(120);
-
-        let non_empty = a.and_with(&b);
-        assert!(non_empty);
-        assert!(!a.test(10));
-        assert!(a.test(50));
-        assert!(a.test(100));
-        assert!(!a.test(120));
-        assert_eq!(a.count_ones(), 2);
-    }
-
-    #[test]
-    fn test_and_with_empty_result() {
-        let mut a = BitSet::new(128);
-        let mut b = BitSet::new(128);
-        a.set(10);
-        b.set(20);
-
-        let non_empty = a.and_with(&b);
-        assert!(!non_empty);
-        assert!(a.is_clear());
-    }
-
-    #[test]
     fn test_iter_ones() {
         let mut bs = BitSet::new(200);
         bs.set(0);
@@ -245,16 +167,6 @@ mod tests {
         let bs = BitSet::new(100);
         let ones: Vec<usize> = bs.iter_ones().collect();
         assert!(ones.is_empty());
-    }
-
-    #[test]
-    fn test_first_one() {
-        let mut bs = BitSet::new(200);
-        assert_eq!(bs.first_one(), None);
-        bs.set(150);
-        assert_eq!(bs.first_one(), Some(150));
-        bs.set(50);
-        assert_eq!(bs.first_one(), Some(50));
     }
 
     #[test]

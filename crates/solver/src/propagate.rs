@@ -3,7 +3,7 @@
 //! crossing slots drop words when their own turn comes.
 
 use crate::constraint::{ConstraintGraph, Link};
-use orca_core::bitset::{bits, letters, ALL_LETTERS};
+use orca_core::bitset::{letters, ALL_LETTERS};
 use orca_core::dict::WordList;
 use orca_core::grid::{Grid, SlotPos};
 
@@ -25,14 +25,14 @@ pub(crate) fn propagate(
 ) -> bool {
     state
         .prop_witnesses
-        .resize_with(graph.num_links(), Default::default);
+        .resize_with(graph.num_links, Default::default);
 
     while let Some(slot_id) = state.dequeue() {
         let list = lists.get(slot_id);
         if state.domains[slot_id].apply_limits(list) > 0 {
             state.stats.propagations += 1;
         }
-        if state.domains[slot_id].is_empty() {
+        if state.domains[slot_id].count() == 0 {
             state.stats.wipeouts += 1;
             state.clear_queue();
             return false;
@@ -46,7 +46,8 @@ pub(crate) fn propagate(
     true
 }
 
-/// Resolve supports using restored negative bounds and revalidated positive hints.
+/// Find the letters a slot's candidates have at each crossing, and narrow its masks to
+/// them.
 #[inline]
 fn discover_crossing_letters(
     state: &mut SolverState,
@@ -54,68 +55,26 @@ fn discover_crossing_letters(
     list: &WordList,
     slot_id: usize,
 ) -> [u32; MAX_SLOT_LEN] {
-    let mut possible_at_pos = state.domains[slot_id].letter_masks;
-    if !state.domains[slot_id].values().few_words() {
-        for &Link { id, pos, .. } in &graph.links[slot_id] {
-            possible_at_pos[pos] = state.prop_witnesses[id].letters(
-                state.domains[slot_id].values(),
-                list,
-                pos,
-                possible_at_pos[pos],
-            );
-        }
+    let domain = &mut state.domains[slot_id];
+    let mut masks = domain.letter_masks;
+    let candidates = domain.candidates();
+    if candidates.few_words() {
+        let len = list.word_len();
+        masks[..len].copy_from_slice(&list.letters_used(candidates)[..len]);
     } else {
-        let positions = graph.links[slot_id].iter().map(|link| 1u32 << link.pos);
-        let positions_needed = positions.fold(0, |all, pos| all | pos);
-        batch_compute_possible_letters(
-            &state.domains[slot_id],
-            list,
-            positions_needed,
-            &mut possible_at_pos,
-        );
-    }
-
-    // Refinement alone does not need a new snapshot: if candidates have
-    // changed at this decision level, their pre-change domain (including
-    // masks) is already saved. Otherwise this refinement is also valid
-    // for the unchanged parent domain. Restoring an older, broader mask
-    // is safe. Candidate mutations MUST still save the domain first.
-    state.domains[slot_id].letter_masks = possible_at_pos;
-
-    possible_at_pos
-}
-
-/// Discover letters at all requested crossing positions in one pass over words.
-/// Used when a domain has few words.
-/// Requested positions are overwritten; other positions retain their bounds.
-#[inline]
-fn batch_compute_possible_letters(
-    domain: &SlotDomain,
-    list: &WordList,
-    positions_needed: u32,
-    out: &mut [u32; MAX_SLOT_LEN],
-) {
-    // Initialize needed positions to 0 for OR accumulation
-    for pos in bits(positions_needed.into()) {
-        out[pos] = 0;
-    }
-
-    // Single pass: iterate domain once, update all positions per word
-    let word_len = list.word_len();
-    let word_bytes = &list.word_bytes;
-    let mut unsaturated = positions_needed;
-    for word_id in domain.iter_candidates() {
-        let base = word_id * word_len;
-        for pos in bits(unsaturated.into()) {
-            out[pos] |= 1u32 << word_bytes[base + pos];
-            if out[pos] == ALL_LETTERS {
-                unsaturated &= !(1u32 << pos);
+        for &Link { id, pos, .. } in &graph.links[slot_id] {
+            // Every candidate has an allowed letter, so if only one is, they all have it.
+            if !masks[pos].is_power_of_two() {
+                masks[pos] = state.prop_witnesses[id].letters(candidates, list, pos, masks[pos]);
             }
         }
-        if unsaturated == 0 {
-            break;
-        }
     }
+
+    // This needs no snapshot. If candidates have changed at this decision level, the
+    // domain was saved before that, masks included. If not, the narrower masks are also
+    // right for the parent.
+    domain.letter_masks = masks;
+    masks
 }
 
 /// How many candidates have each of the letters `among` at a position. Counts of other
@@ -128,17 +87,13 @@ pub(crate) fn letter_counts_at(
     among: u32,
 ) -> [u32; 26] {
     let mut counts = [0u32; 26];
-    if domain.values().few_words() {
-        let word_len = list.word_len();
-        let word_bytes = &list.word_bytes;
-        // `for_each` walks block by block, without the flattened iterator's
-        // per-item bookkeeping.
-        domain.iter_candidates().for_each(|word_id| {
-            counts[word_bytes[word_id * word_len + pos] as usize] += 1;
-        });
+    let candidates = domain.candidates();
+    if candidates.few_words() {
+        let count = |id| counts[list.letters(id)[pos] as usize] += 1;
+        candidates.iter().for_each(count);
     } else {
         for letter in letters(among) {
-            counts[letter] = domain.values().count_in(&list.letter_bits[pos][letter]);
+            counts[letter] = candidates.count_in(&list.letter_bits[pos][letter]);
         }
     }
     counts
@@ -180,11 +135,9 @@ pub(crate) fn initial_propagate(
 
 /// Enforce cell-level symmetry: letter(cell_a) ≤ letter(cell_b).
 ///
-/// Fixpoint loop: prune letters from A that exceed max(possible_B),
-/// prune letters from B below min(possible_A), then propagate and repeat.
-///
-/// Returns whether the cells are now tied, both limited to the same single letter,
-/// or `None` if some slot has no words left.
+/// Assumes propagation has just succeeded, so both cells have letters left. Returns
+/// whether the cells are now tied, both limited to the same single letter, or `None` if
+/// some slot has no words left.
 pub(crate) fn enforce_cell_symmetry(
     state: &mut SolverState,
     graph: &ConstraintGraph,
@@ -192,131 +145,41 @@ pub(crate) fn enforce_cell_symmetry(
     cell_a: SlotPos,
     cell_b: SlotPos,
 ) -> Option<bool> {
+    let list_a = lists.get(cell_a.slot_id);
+    let list_b = lists.get(cell_b.slot_id);
     loop {
-        let list_a = lists.get(cell_a.slot_id);
-        let list_b = lists.get(cell_b.slot_id);
-
-        let possible_a = letters_at(&state.domains[cell_a.slot_id], list_a, cell_a.pos);
-        let possible_b = letters_at(&state.domains[cell_b.slot_id], list_b, cell_b.pos);
-
-        if possible_a == 0 || possible_b == 0 {
-            return None;
+        let a = letters_at(&state.domains[cell_a.slot_id], list_a, cell_a.pos);
+        let b = letters_at(&state.domains[cell_b.slot_id], list_b, cell_b.pos);
+        let up_to_last_b = ALL_LETTERS >> (b.leading_zeros() - ALL_LETTERS.leading_zeros());
+        let from_first_a = ALL_LETTERS << a.trailing_zeros() & ALL_LETTERS;
+        if a & !up_to_last_b == 0 && b & !from_first_a == 0 {
+            return Some(a == b && a.is_power_of_two());
         }
-
-        // max_b = index of highest viable letter in possible_b (0=A, 25=Z)
-        let max_b = 31 - possible_b.leading_zeros();
-        // min_a = index of lowest viable letter in possible_a (0=A, 25=Z)
-        let min_a = possible_a.trailing_zeros();
-
-        // allowed_a: letters ≤ max_b
-        let allowed_a = possible_a & ((1u32 << (max_b + 1)) - 1);
-        // allowed_b: letters ≥ min_a
-        let allowed_b = possible_b & !((1u32 << min_a) - 1);
-
-        if allowed_a == possible_a && allowed_b == possible_b {
-            return Some(possible_a == possible_b && possible_a.is_power_of_two());
-        }
-
-        state.limit_letters(list_a, cell_a, allowed_a);
-        state.limit_letters(list_b, cell_b, allowed_b);
+        state.limit_letters(list_a, cell_a, up_to_last_b);
+        state.limit_letters(list_b, cell_b, from_first_a);
         if !propagate(state, graph, lists) {
             return None;
         }
-        // Loop back to re-check: propagation may have further restricted domains
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constraint::ConstraintGraph;
-    use orca_core::grid::Grid;
-
-    use crate::test_utils::{init_state, open_square_dict, test_dict};
-
-    #[test]
-    fn test_initial_propagate_no_prefilled() {
-        let grid = Grid::parse("1 3\n...\n").unwrap();
-        let dict = test_dict();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
-
-        let result = initial_propagate(&mut state, &graph, &lists, &grid);
-        assert!(result);
-    }
+    use crate::test_utils::{open_square_dict, set_up, test_dict, words_in_order};
+    use crate::witnesses::Witnesses;
+    use orca_core::bitset::BitSet;
 
     #[test]
-    fn test_initial_propagate_with_prefilled() {
-        let grid = Grid::parse("1 3\nC..\n").unwrap();
+    fn prefilled_letters_filter_words() {
         let dict = test_dict();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
-
-        let result = initial_propagate(&mut state, &graph, &lists, &grid);
-        assert!(result);
-        // Only words starting with C should remain: CAR, CAT, COT
-        assert_eq!(state.domains[0].count(), 3);
-    }
-
-    #[test]
-    fn test_propagate_assignment() {
-        let grid = Grid::parse("1 3\n...\n").unwrap();
-        let dict = test_dict();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
-
-        let slot0_list = dict.word_list(3).unwrap();
-        let cat_id = slot0_list.words.iter().position(|w| w == "CAT").unwrap();
-
-        state.push_level();
-        state.save_domain(0);
-        // Restrict domain to just the one word
-        let mut single = orca_core::bitset::BitSet::new(slot0_list.words.len());
-        single.set(cat_id);
-        state.domains[0].intersect(&single);
-        state.enqueue(0);
-        let result = propagate(&mut state, &graph, &lists);
-        assert!(result);
-        assert_eq!(state.domains[0].count(), 1);
-    }
-
-    #[test]
-    fn test_propagate_wipeout() {
-        // Prefilling Z at position 0 should wipe out — no words start with Z in test_dict
-        let grid = Grid::parse("1 3\nZ..\n").unwrap();
-        let dict = test_dict();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
-
-        let result = initial_propagate(&mut state, &graph, &lists, &grid);
-        assert!(!result, "Should detect wipeout: no words start with Z");
-    }
-
-    #[test]
-    fn test_propagate_from_multiple_slots() {
-        // Test several changed slots at once.
-        // Use a 1x3 grid (single slot), restrict domain, then propagate from it.
-        let grid = Grid::parse("1 3\n...\n").unwrap();
-        let dict = test_dict();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
-
-        let list = dict.word_list(3).unwrap();
-        // Restrict to just CAT
-        let cat_id = list.words.iter().position(|w| w == "CAT").unwrap();
-        let mut single = orca_core::bitset::BitSet::new(list.words.len());
-        single.set(cat_id);
-        state.domains[0].intersect(&single);
-
-        state.enqueue(0);
-        let result = propagate(&mut state, &graph, &lists);
-        assert!(result);
-        assert_eq!(state.domains[0].count(), 1);
+        // Words starting with C: CAR, CAT, COT. None start with Z.
+        for (text, expected) in [("...", Some(16)), ("C..", Some(3)), ("Z..", None)] {
+            let grid = Grid::parse(&format!("1 3\n{text}\n")).unwrap();
+            let (graph, lists, mut state) = set_up(&grid, &dict);
+            let consistent = initial_propagate(&mut state, &graph, &lists, &grid);
+            assert_eq!(consistent.then(|| state.domains[0].count()), expected);
+        }
     }
 
     #[test]
@@ -355,9 +218,7 @@ mod tests {
     fn test_enforce_cell_symmetry() {
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = open_square_dict();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
+        let (graph, lists, mut state) = set_up(&grid, &dict);
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
 
         let cell_a = SlotPos { slot_id: 0, pos: 0 };
@@ -382,86 +243,41 @@ mod tests {
         assert_eq!(result, Some(true));
         assert_eq!(letters(&state, cell_a), 0b00001);
     }
-}
-
-#[cfg(test)]
-mod cached_mask_tests {
-    use super::*;
-    use orca_core::dict::Dictionary;
 
     #[test]
-    fn prior_masks_match_full_letter_checks_after_shrink_and_reset() {
-        let text: String = (0..4097)
-            .map(|i| {
-                format!(
-                    "{}{}{};1\n",
-                    (b'A' + (i / 676) as u8) as char,
-                    (b'A' + (i / 26 % 26) as u8) as char,
-                    (b'A' + (i % 26) as u8) as char
-                )
-            })
-            .collect();
-        let dict = Dictionary::parse(&text).unwrap();
+    fn witnesses_match_full_letter_checks_after_shrinking_and_resetting() {
+        let dict = words_in_order(26, 4097);
         let list = dict.word_list(3).unwrap();
-        let mut domain = list.all.clone();
-        let mut letters = [ALL_LETTERS; MAX_SLOT_LEN];
-        let mut witnesses: [_; 3] = std::array::from_fn(|_| crate::witnesses::Witnesses::default());
-        for phase in 0..3 {
-            if phase == 1 {
-                for word in 0..676 {
-                    domain.blocks_mut()[word / 64] &= !(1 << (word % 64));
-                }
-            } else if phase == 2 {
-                domain = list.all.clone();
-                letters.fill(ALL_LETTERS); // New propagation call after backtracking.
+        let mut without_a = list.all.clone();
+        for word in 0..676 {
+            without_a.blocks_mut()[word / 64] &= !(1 << (word % 64));
+        }
+        let mut witnesses: [_; 3] = std::array::from_fn(|_| Witnesses::default());
+        let mut masks = [ALL_LETTERS; 3];
+        for words in [&list.all, &without_a, &list.all] {
+            if words == &list.all {
+                masks.fill(ALL_LETTERS); // As after backtracking.
             }
-            let domain = SlotDomain::new(domain.clone());
-            assert!(!domain.values().few_words());
+            let domain = SlotDomain::new(words.clone());
+            assert!(!domain.candidates().few_words());
             for pos in 0..3 {
-                letters[pos] = witnesses[pos].letters(domain.values(), list, pos, letters[pos]);
-            }
-            for (pos, &mask) in letters.iter().take(3).enumerate() {
-                assert_eq!(mask, letters_at(&domain, list, pos));
+                masks[pos] = witnesses[pos].letters(domain.candidates(), list, pos, masks[pos]);
+                assert_eq!(masks[pos], letters_at(&domain, list, pos));
             }
         }
     }
-}
 
-#[cfg(test)]
-mod persistent_mask_tests {
-    use super::*;
-    use orca_core::dict::Dictionary;
-
-    fn dictionary() -> Dictionary {
-        let text: String = (0..4097)
-            .map(|i| {
-                format!(
-                    "{}{}{};1\n",
-                    (b'A' + (i / 676) as u8) as char,
-                    (b'A' + (i / 26 % 26) as u8) as char,
-                    (b'A' + (i % 26) as u8) as char
-                )
-            })
-            .collect();
-        Dictionary::parse(&text).unwrap()
-    }
     fn refresh(state: &mut SolverState, list: &WordList) {
         let d = &mut state.domains[0];
-        let mut masks = d.letter_masks;
-        assert_eq!(
-            d.iter_candidates().collect::<Vec<_>>(),
-            d.candidates().iter_ones().collect::<Vec<_>>()
-        );
-        assert_eq!(d.count(), d.candidates().count_ones());
-        batch_compute_possible_letters(d, list, 7, &mut masks);
-        for (pos, mask) in masks.iter().take(3).enumerate() {
-            assert_eq!(*mask, letters_at(d, list, pos), "a mask omits a letter");
+        let used = list.letters_used(d.candidates());
+        for (pos, &mask) in used.iter().take(3).enumerate() {
+            assert_eq!(mask, letters_at(d, list, pos), "a mask omits a letter");
         }
-        d.letter_masks = masks;
+        d.letter_masks[..3].copy_from_slice(&used[..3]);
     }
     #[test]
     fn nested_backtracking_restores_masks_and_candidates_together() {
-        let dict = dictionary();
+        let dict = words_in_order(26, 4097);
         let b = dict.word_list(3).unwrap();
         let mut state = SolverState::new(vec![SlotDomain::new(b.all.clone())]);
         refresh(&mut state, b);
@@ -483,13 +299,13 @@ mod persistent_mask_tests {
         refresh(&mut state, b);
         state.pop_level();
         assert_eq!(state.domains[0].letter_masks, root_masks);
-        assert_eq!(state.domains[0].candidates(), &b.all);
+        assert_eq!(state.domains[0].candidates().bits(), &b.all);
         refresh(&mut state, b);
         assert_eq!(clone.domains[0].letter_masks[1], 2);
     }
     #[test]
     fn refinement_without_candidate_changes_needs_no_new_snapshot() {
-        let dict = dictionary();
+        let dict = words_in_order(26, 4097);
         let b = dict.word_list(3).unwrap();
         let mut state = SolverState::new(vec![SlotDomain::new(b.all.clone())]);
         state.push_level();
@@ -507,13 +323,6 @@ mod persistent_mask_tests {
         assert_eq!(state.domains[0].letter_masks, masks);
         refresh(&mut state, b);
     }
-}
-
-#[cfg(test)]
-mod propagation_cache_tests {
-    use super::*;
-    use crate::test_utils::init_state;
-    use orca_core::dict::Dictionary;
 
     fn assert_matches_words(state: &SolverState, graph: &ConstraintGraph, lists: &WordLists) {
         let sources = graph.links.iter().enumerate();
@@ -521,16 +330,14 @@ mod propagation_cache_tests {
         for (source, &Link { pos, neighbor, .. }) in links {
             let list = lists.get(source);
             let domain = &state.domains[source];
-            let letters = domain.candidates().iter_ones().fold(0u32, |mask, word| {
-                mask | 1 << list.word_bytes[word * list.word_len() + pos]
-            });
+            let letters = domain
+                .candidates()
+                .iter()
+                .fold(0u32, |mask, word| mask | 1 << list.letters(word)[pos]);
             assert_eq!(letters & !domain.letter_masks[pos], 0);
             let other = lists.get(neighbor.slot_id);
-            for word in state.domains[neighbor.slot_id].candidates().iter_ones() {
-                assert_ne!(
-                    letters & (1 << other.word_bytes[word * other.word_len() + neighbor.pos]),
-                    0
-                );
+            for word in state.domains[neighbor.slot_id].candidates().iter() {
+                assert_ne!(letters & (1 << other.letters(word)[neighbor.pos]), 0);
             }
         }
     }
@@ -538,11 +345,9 @@ mod propagation_cache_tests {
     /// The masks are the whole state: a domain holds exactly the words that fit them.
     #[test]
     fn domains_hold_exactly_the_words_that_fit_their_masks() {
-        let dict = crate::test_utils::open_square_dict();
+        let dict = open_square_dict();
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
+        let (graph, lists, mut state) = set_up(&grid, &dict);
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
         let root = state.domains.clone();
         let mut outcomes = [0; 2];
@@ -557,18 +362,17 @@ mod propagation_cache_tests {
                     for (id, domain) in state.domains.iter().enumerate() {
                         let list = lists.get(id);
                         let fits = |word: &usize| {
-                            let letters = &list.word_bytes[word * 3..][..3];
-                            let mut pairs = letters.iter().zip(&domain.letter_masks);
+                            let mut pairs = list.letters(*word).iter().zip(&domain.letter_masks);
                             pairs.all(|(&l, mask)| mask >> l & 1 != 0)
                         };
                         let fitting = (0..list.words.len()).filter(fits);
-                        assert!(domain.iter_candidates().eq(fitting));
+                        assert!(domain.candidates().iter().eq(fitting));
                     }
                     assert_matches_words(&state, &graph, &lists);
                 }
                 state.pop_level();
                 for (domain, root) in state.domains.iter().zip(&root) {
-                    assert_eq!(domain.candidates(), root.candidates());
+                    assert_eq!(domain.candidates().bits(), root.candidates().bits());
                 }
                 assert_eq!(state.dequeue(), None);
             }
@@ -578,25 +382,13 @@ mod propagation_cache_tests {
 
     #[test]
     fn propagation_crosses_cutoff_and_restores_sibling_supports() {
-        let text: String = (0..729)
-            .map(|i| {
-                format!(
-                    "{}{}{};1\n",
-                    (b'A' + (i / 81) as u8) as char,
-                    (b'A' + (i / 9 % 9) as u8) as char,
-                    (b'A' + (i % 9) as u8) as char
-                )
-            })
-            .collect();
-        let dict = Dictionary::parse(&text).unwrap();
+        let dict = words_in_order(9, 729);
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
+        let (graph, lists, mut state) = set_up(&grid, &dict);
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
         let root = state.domains.clone();
         let list = dict.word_list(3).unwrap();
-        let cutoff = list.all.blocks().len();
+        let cutoff = 3 * list.all.blocks().len();
         for count in [600, cutoff + 1, cutoff, 1, cutoff, cutoff + 1, 600] {
             state.push_level();
             state.save_domain(0);
@@ -617,19 +409,19 @@ mod propagation_cache_tests {
             (0..grid.slots.len()).for_each(|slot_id| fresh.enqueue(slot_id));
             assert!(propagate(&mut fresh, &graph, &lists));
             for (a, b) in state.domains.iter().zip(&fresh.domains) {
-                assert_eq!(a.candidates(), b.candidates());
+                assert_eq!(a.candidates().bits(), b.candidates().bits());
             }
             // Failure must not leave negative knowledge behind after backtracking.
             state.push_level();
             state.save_domain(0);
-            state.domains[0].intersect(&orca_core::bitset::BitSet::new(729));
+            state.domains[0].intersect(&BitSet::new(729));
             state.enqueue(0);
             assert!(!propagate(&mut state, &graph, &lists));
             state.pop_level();
             assert_matches_words(&state, &graph, &lists);
             state.pop_level();
             for (a, b) in state.domains.iter().zip(&root) {
-                assert_eq!(a.candidates(), b.candidates());
+                assert_eq!(a.candidates().bits(), b.candidates().bits());
                 assert_eq!(a.letter_masks, b.letter_masks);
             }
             (0..grid.slots.len()).for_each(|slot_id| state.enqueue(slot_id));

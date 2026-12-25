@@ -1,6 +1,6 @@
-//! Constraint graph: per-slot adjacency lists built from grid crossings.
-//! Crossings are sorted by cell scan-tier then length-sum for the bounded
-//! crossing scan in the solver's branching heuristic.
+//! Which slots cross where.
+
+use std::cmp::Reverse;
 
 use orca_core::grid::{Crossing, Grid, SlotPos};
 
@@ -15,36 +15,22 @@ pub struct Link {
     pub neighbor: SlotPos,
 }
 
-/// The constraint graph: crossings between slots and per-slot adjacency lists.
+/// The crossings between slots, as a list to branch on and as per-slot adjacency lists.
 #[derive(Debug, Clone)]
 pub struct ConstraintGraph {
-    /// All crossing pairs.
+    /// Crossings of two slots that both need a word, in the order to consider them.
     pub crossings: Vec<Crossing>,
     /// `links[slot_id]`: the crossings of each slot.
     pub links: Vec<Vec<Link>>,
+    /// How many links there are across all slots.
+    pub num_links: usize,
 }
 
 impl ConstraintGraph {
     /// Build a constraint graph from a parsed grid.
     pub fn from_grid(grid: &Grid) -> Self {
-        let mut crossings = grid.crossings.clone();
-
-        // Sort crossings by cell scan-tier (ascending), then length-sum
-        // (descending) -- the sum of both slots' lengths. The bounded scan in
-        // find_best_crossing() thus visits lower tiers, and longer slots within a
-        // tier, first.
-        let slot_len = grid.slots.iter().map(|s| s.len).collect::<Vec<_>>();
-        crossings.sort_by(|a, b| {
-            let len = |x: &Crossing| slot_len[x.a.slot_id] + slot_len[x.b.slot_id];
-            let tier = |x: &Crossing| {
-                let (row, col) = grid.coords(x.a);
-                grid.scan_tier[row][col]
-            };
-            tier(a).cmp(&tier(b)).then_with(|| len(b).cmp(&len(a)))
-        });
-
         let mut links = vec![Vec::new(); grid.slots.len()];
-        let directed = crossings.iter().flat_map(|c| [(c.a, c.b), (c.b, c.a)]);
+        let directed = grid.crossings.iter().flat_map(|c| [(c.a, c.b), (c.b, c.a)]);
         for (id, (own, neighbor)) in directed.enumerate() {
             links[own.slot_id].push(Link {
                 id,
@@ -53,12 +39,22 @@ impl ConstraintGraph {
             });
         }
 
-        ConstraintGraph { crossings, links }
-    }
+        // Lower tiers first, and longer slots within a tier: branching looks at a
+        // limited number of crossings from the start of this list.
+        let slot = |cell: SlotPos| &grid.slots[cell.slot_id];
+        let mut crossings = grid.crossings.clone();
+        crossings.retain(|c| slot(c.a).is_fill() && slot(c.b).is_fill());
+        crossings.sort_by_key(|c| {
+            let (row, col) = grid.coords(c.a);
+            let total_len = slot(c.a).len + slot(c.b).len;
+            (grid.scan_tier[row][col], Reverse(total_len))
+        });
 
-    /// The number of links across all slots.
-    pub fn num_links(&self) -> usize {
-        self.crossings.len() * 2
+        ConstraintGraph {
+            crossings,
+            links,
+            num_links: grid.crossings.len() * 2,
+        }
     }
 }
 
@@ -99,6 +95,6 @@ mod tests {
             }
         }
         ids.sort();
-        assert_eq!(ids, (0..graph.num_links()).collect::<Vec<_>>());
+        assert_eq!(ids, (0..graph.num_links).collect::<Vec<_>>());
     }
 }

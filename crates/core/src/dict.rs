@@ -4,56 +4,70 @@
 
 use crate::bitset::BitSet;
 use crate::domain::CandidateSet;
+use crate::grid::MAX_SLOT_LEN;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-// Packed subset order matches the extraction in letter_union. Q reuses its index.
+/// Letters whose unions are precomputed together: every subset of each group.
 const UNION_GROUPS: [&[usize]; 6] = [
     &[0, 4, 7, 8, 14, 20],    // AEHIOU
     &[1, 2, 6, 12, 15],       // BCGMP
     &[3, 11, 13, 17, 18, 19], // DLNRST
     &[5, 10, 21, 22, 24],     // FKVWY
     &[9, 23, 25],             // JXZ
-    &[16],                    // Q (existing index)
+    &[16],                    // Q
 ];
+
+/// Where to find a letter mask's subset of each group in a union table, derived from
+/// `UNION_GROUPS` at compile time.
 struct UnionLayout {
-    letter_group: [usize; 26],
-    group_masks: [u32; 6],
-    offsets: [usize; 6],
-    rows: usize,
+    /// The mask rearranged so that each group's letters are adjacent, looked up nine
+    /// letters at a time.
+    regrouped: [[u32; 512]; 3],
+    /// Each group's first bit in a rearranged mask.
+    shifts: [usize; 6],
+    /// Each group's first row in the table, which has a row per subset.
+    rows: [usize; 6],
+    num_rows: usize,
 }
 
-// Derive lookup metadata at compile time; only subset packing in the hot loop
-// is specialized. Keep the group definition above as the source of truth.
 const fn union_layout() -> UnionLayout {
     let mut layout = UnionLayout {
-        letter_group: [0; 26],
-        group_masks: [0; 6],
-        offsets: [0; 6],
-        rows: 0,
+        regrouped: [[0; 512]; 3],
+        shifts: [0; 6],
+        rows: [0; 6],
+        num_rows: 0,
     };
+    let mut new_bit = 0;
     let mut group = 0;
     while group < UNION_GROUPS.len() {
         let letters = UNION_GROUPS[group];
-        layout.offsets[group] = layout.rows;
-        if letters.len() > 1 {
-            layout.rows += 1 << letters.len();
-        }
-        let mut bit = 0;
-        while bit < letters.len() {
-            let letter = letters[bit];
-            layout.letter_group[letter] = group;
-            layout.group_masks[group] |= 1 << letter;
-            bit += 1;
+        layout.shifts[group] = new_bit;
+        layout.rows[group] = layout.num_rows;
+        layout.num_rows += 1 << letters.len();
+        let mut i = 0;
+        while i < letters.len() {
+            let mut part = 0;
+            while part < 512 {
+                if part >> (letters[i] % 9) & 1 != 0 {
+                    layout.regrouped[letters[i] / 9][part] |= 1 << new_bit;
+                }
+                part += 1;
+            }
+            new_bit += 1;
+            i += 1;
         }
         group += 1;
     }
     layout
 }
-const UNION_LAYOUT: UnionLayout = union_layout();
+static UNION_LAYOUT: UnionLayout = union_layout();
+
+/// Words are read this many letters at a time.
+const READ_WIDTH: usize = 8;
 
 /// Bits in a rounded letter frequency. See [`WordList::letter_weight`].
 const WEIGHT_BITS: usize = 4;
@@ -71,9 +85,8 @@ pub struct WordList {
     pub letter_bits: Vec<[BitSet; 26]>,
     /// All-ones bitset (starting domain for a slot of this length).
     pub all: BitSet,
-    /// Flat byte array: `word_bytes[word_id * word_len() + pos]` = letter index (0-25).
-    /// Eliminates String pointer chases in small-domain iteration paths.
-    pub word_bytes: Vec<u8>,
+    /// The letters (0-25) of every word, each padded to a multiple of `READ_WIDTH`.
+    padded_letters: Vec<u8>,
     /// `weight_bits[position][k]`: the letters whose weight has bit `k` set.
     weight_bits: Vec<[u32; WEIGHT_BITS]>,
 }
@@ -85,12 +98,13 @@ impl WordList {
         let mut letter_bits: Vec<[BitSet; 26]> = (0..len)
             .map(|_| std::array::from_fn(|_| BitSet::new(num_words)))
             .collect();
-        let mut word_bytes = Vec::with_capacity(num_words * len);
+        let stride = len.next_multiple_of(READ_WIDTH);
+        let mut padded_letters = vec![0; num_words * stride];
         for (word_id, word) in words.iter().enumerate() {
             for (pos, ch) in word.bytes().enumerate() {
                 let letter = ch - b'A';
                 letter_bits[pos][letter as usize].set(word_id);
-                word_bytes.push(letter);
+                padded_letters[word_id * stride + pos] = letter;
             }
         }
         let weight_bits = letter_bits.iter().map(weight_bits).collect();
@@ -99,7 +113,7 @@ impl WordList {
             words,
             letter_bits,
             all: BitSet::new_all_set(num_words),
-            word_bytes,
+            padded_letters,
             weight_bits,
         }
     }
@@ -115,37 +129,48 @@ impl WordList {
         self.letter_bits.len()
     }
 
-    /// Materialize the words whose letter at `pos` belongs to `allowed`.
-    pub fn letter_union(&self, pos: usize, allowed: u32, out: &mut [u64]) {
-        debug_assert_eq!(out.len(), self.all.blocks().len());
-        let mut sources = [&[][..]; 6];
-        let count = self.letter_sources(pos, allowed, &mut sources);
-        if count == 0 {
-            out.fill(0);
-            return;
-        }
-        out.copy_from_slice(sources[0]);
-        for source in &sources[1..count] {
-            for (dst, src) in out.iter_mut().zip(*source) {
-                *dst |= src;
-            }
+    /// The letters (0-25) of a word.
+    #[inline]
+    pub fn letters(&self, word_id: usize) -> &[u8] {
+        let stride = self.word_len().next_multiple_of(READ_WIDTH);
+        &self.padded_letters[word_id * stride..][..self.word_len()]
+    }
+
+    /// The letters that some words have at each position, as masks. Positions past the
+    /// end of the words are unspecified.
+    #[inline]
+    pub fn letters_used(&self, words: &CandidateSet) -> [u32; MAX_SLOT_LEN] {
+        match self.word_len().div_ceil(READ_WIDTH) {
+            0 | 1 => self.read_letters::<{ READ_WIDTH }>(words),
+            2 => self.read_letters::<{ 2 * READ_WIDTH }>(words),
+            3 => self.read_letters::<{ 3 * READ_WIDTH }>(words),
+            4 => self.read_letters::<{ 4 * READ_WIDTH }>(words),
+            _ => unreachable!("no slot is longer than {MAX_SLOT_LEN}"),
         }
     }
 
-    /// Intersect a domain with the allowed-letter union and count removals.
-    /// Select sources once, then combine and intersect each block without
-    /// materializing a temporary filter. The caller preserves its snapshot.
+    /// A fixed width lets every word be read with the same few vector instructions.
+    fn read_letters<const WIDTH: usize>(&self, words: &CandidateSet) -> [u32; MAX_SLOT_LEN] {
+        let mut used = [0; WIDTH];
+        words.iter().for_each(|id| {
+            let word: &[u8; WIDTH] = self.padded_letters[id * WIDTH..][..WIDTH]
+                .try_into()
+                .unwrap();
+            for (used, letter) in used.iter_mut().zip(word) {
+                *used |= 1u32 << (letter & 31);
+            }
+        });
+        let mut masks = [0; MAX_SLOT_LEN];
+        masks[..WIDTH].copy_from_slice(&used);
+        masks
+    }
+
+    /// Keep only the words whose letter at `pos` is in `allowed`.
     #[inline]
-    pub fn intersect_letter_union(
-        &self,
-        pos: usize,
-        allowed: u32,
-        domain: &mut CandidateSet,
-    ) -> u32 {
-        debug_assert_eq!(domain.bits().blocks().len(), self.all.blocks().len());
+    pub fn limit_letters(&self, pos: usize, allowed: u32, domain: &mut CandidateSet) {
         let mut sources = [&[][..]; 6];
         let count = self.letter_sources(pos, allowed, &mut sources);
-        domain.intersect_union(&sources, count)
+        domain.intersect_union(&sources, count);
     }
 
     /// Roughly how common the letters in a mask are at `pos`, for comparing masks at
@@ -158,8 +183,8 @@ impl WordList {
             .sum()
     }
 
-    /// Select at most one precomputed subset per group. Zero and singleton
-    /// masks bypass lazy table initialization; Q uses its existing index.
+    /// Bitsets whose union is the words with an `allowed` letter at `pos`: at most one
+    /// per letter group. Returns how many. A single letter needs no union table.
     #[inline]
     fn letter_sources<'a>(
         &'a self,
@@ -168,101 +193,57 @@ impl WordList {
         sources: &mut [&'a [u64]; 6],
     ) -> usize {
         debug_assert_eq!(allowed >> 26, 0);
-        if allowed == 0 {
-            return 0;
-        }
         if allowed.is_power_of_two() {
             sources[0] = self.letter_bits[pos][allowed.trailing_zeros() as usize].blocks();
             return 1;
         }
-        let n = self.all.blocks().len();
-        let table = self.unions[pos].get_or_init(|| {
-            let mut table = vec![0; UNION_LAYOUT.rows * n];
-            for (group, letters) in UNION_GROUPS.iter().enumerate() {
-                if letters.len() == 1 {
-                    continue;
-                }
-                for subset in 1usize..(1 << letters.len()) {
-                    let previous = subset & (subset - 1);
-                    let letter = letters[subset.trailing_zeros() as usize];
-                    let single = self.letter_bits[pos][letter].blocks();
-                    let dst = (UNION_LAYOUT.offsets[group] + subset) * n;
-                    let src = (UNION_LAYOUT.offsets[group] + previous) * n;
-                    for b in 0..n {
-                        table[dst + b] = table[src + b] | single[b];
-                    }
-                }
-            }
-            table.into_boxed_slice()
-        });
-        let mut remaining = allowed;
+        let width = self.all.blocks().len();
+        let table = self.unions[pos].get_or_init(|| self.union_table(pos));
+        let [low, middle, high] = &UNION_LAYOUT.regrouped;
+        let allowed = allowed as usize;
+        let regrouped = low[allowed & 511] | middle[allowed >> 9 & 511] | high[allowed >> 18 & 511];
         let mut count = 0;
-        while remaining != 0 {
-            let group = UNION_LAYOUT.letter_group[remaining.trailing_zeros() as usize];
-            let subset = match group {
-                0 => {
-                    ((remaining & 1)
-                        | (((remaining >> 4) & 1) << 1)
-                        | (((remaining >> 7) & 3) << 2)
-                        | (((remaining >> 14) & 1) << 4)
-                        | (((remaining >> 20) & 1) << 5)) as usize
-                }
-                1 => {
-                    (((remaining >> 1) & 3)
-                        | (((remaining >> 6) & 1) << 2)
-                        | (((remaining >> 12) & 1) << 3)
-                        | (((remaining >> 15) & 1) << 4)) as usize
-                }
-                2 => {
-                    (((remaining >> 3) & 1)
-                        | (((remaining >> 11) & 1) << 1)
-                        | (((remaining >> 13) & 1) << 2)
-                        | (((remaining >> 17) & 7) << 3)) as usize
-                }
-                3 => {
-                    (((remaining >> 5) & 1)
-                        | (((remaining >> 10) & 1) << 1)
-                        | (((remaining >> 21) & 3) << 2)
-                        | (((remaining >> 24) & 1) << 4)) as usize
-                }
-                4 => {
-                    (((remaining >> 9) & 1)
-                        | (((remaining >> 23) & 1) << 1)
-                        | (((remaining >> 25) & 1) << 2)) as usize
-                }
-                5 => ((remaining >> 16) & 1) as usize,
-                _ => unreachable!(),
-            };
-            remaining &= !UNION_LAYOUT.group_masks[group];
-            let source = match group {
-                5 => self.letter_bits[pos][UNION_GROUPS[5][0]].blocks(),
-                _ => {
-                    let start = UNION_LAYOUT.offsets[group] * n + subset * n;
-                    &table[start..start + n]
-                }
-            };
-            sources[count] = source;
-            count += 1;
+        for (group, letters) in UNION_GROUPS.iter().enumerate() {
+            let subset =
+                regrouped as usize >> UNION_LAYOUT.shifts[group] & ((1 << letters.len()) - 1);
+            if subset != 0 {
+                sources[count] = &table[(UNION_LAYOUT.rows[group] + subset) * width..][..width];
+                count += 1;
+            }
         }
         count
     }
 
-    /// Get the set of candidate word_ids matching a partial pattern.
-    /// `pattern[i] = Some(mask)` for constrained positions (26-bit letter mask), `None` for unknowns.
-    /// Single-bit mask = exact letter. Multi-bit mask = subset (OR of matching letter bitsets).
-    /// Returns None if no candidates match (empty intersection).
-    pub fn candidates(&self, pattern: &[Option<u32>]) -> Option<BitSet> {
-        debug_assert_eq!(pattern.len(), self.word_len());
-        let mut result = self.all.clone();
-        let mut union = BitSet::new(self.all.num_bits());
-        for (pos, mask) in pattern.iter().enumerate() {
-            let Some(mask) = *mask else { continue };
-            self.letter_union(pos, mask, union.blocks_mut());
-            if !result.and_with(&union) {
-                return None;
+    /// For every subset of every letter group, the words with one of its letters at `pos`.
+    fn union_table(&self, pos: usize) -> Box<[u64]> {
+        let width = self.all.blocks().len();
+        let mut table = vec![0; UNION_LAYOUT.num_rows * width];
+        for (letters, first_row) in UNION_GROUPS.iter().zip(UNION_LAYOUT.rows) {
+            for subset in 1usize..1 << letters.len() {
+                // One letter more than a subset that is already done.
+                let (done, rest) = table.split_at_mut((first_row + subset) * width);
+                let smaller = &done[(first_row + (subset & (subset - 1))) * width..];
+                let letter = letters[subset.trailing_zeros() as usize];
+                let with_letter = self.letter_bits[pos][letter].blocks();
+                for (row, (a, b)) in rest.iter_mut().zip(smaller.iter().zip(with_letter)) {
+                    *row = a | b;
+                }
             }
         }
-        Some(result)
+        table.into_boxed_slice()
+    }
+
+    /// The words that fit a pattern: a mask of allowed letters per position, or `None`
+    /// where any letter will do.
+    pub fn candidates(&self, pattern: &[Option<u32>]) -> CandidateSet {
+        debug_assert_eq!(pattern.len(), self.word_len());
+        let mut words = CandidateSet::new(self.all.clone());
+        for (pos, allowed) in pattern.iter().enumerate() {
+            if let Some(allowed) = *allowed {
+                self.limit_letters(pos, allowed, &mut words);
+            }
+        }
+        words
     }
 }
 
@@ -423,7 +404,7 @@ mod tests {
             subset.letter_bits[0][2].iter_ones().collect::<Vec<_>>(),
             [0, 1]
         );
-        assert_eq!(subset.word_bytes[..6], [2, 0, 17, 2, 0, 19]);
+        assert_eq!(subset.letters(1), [2, 0, 19]);
     }
 
     #[test]
@@ -453,8 +434,7 @@ mod tests {
         let dict = Dictionary::parse(test_dict()).unwrap();
         let list = dict.word_list(3).unwrap();
         let pattern = vec![None, None, None];
-        let cands = list.candidates(&pattern).unwrap();
-        assert_eq!(cands.count_ones(), 6);
+        assert_eq!(list.candidates(&pattern).count(), 6);
     }
 
     #[test]
@@ -463,8 +443,7 @@ mod tests {
         let list = dict.word_list(3).unwrap();
         // Words starting with C: CAT, CAR
         let pattern = vec![Some(letter_mask(b'C')), None, None];
-        let cands = list.candidates(&pattern).unwrap();
-        assert_eq!(cands.count_ones(), 2);
+        assert_eq!(list.candidates(&pattern).count(), 2);
     }
 
     #[test]
@@ -473,8 +452,7 @@ mod tests {
         let list = dict.word_list(3).unwrap();
         // No 3-letter word starts with Z
         let pattern = vec![Some(letter_mask(b'Z')), None, None];
-        let result = list.candidates(&pattern);
-        assert!(result.is_none());
+        assert_eq!(list.candidates(&pattern).count(), 0);
     }
 
     #[test]
@@ -483,8 +461,7 @@ mod tests {
         let list = dict.word_list(3).unwrap();
         // C_T -> CAT
         let pattern = vec![Some(letter_mask(b'C')), None, Some(letter_mask(b'T'))];
-        let cands = list.candidates(&pattern).unwrap();
-        assert_eq!(cands.count_ones(), 1);
+        assert_eq!(list.candidates(&pattern).count(), 1);
     }
 
     #[test]
@@ -494,8 +471,7 @@ mod tests {
         // First letter C or D: CAT, CAR, DOG
         let mask = letter_mask(b'C') | letter_mask(b'D');
         let pattern = vec![Some(mask), None, None];
-        let cands = list.candidates(&pattern).unwrap();
-        assert_eq!(cands.count_ones(), 3);
+        assert_eq!(list.candidates(&pattern).count(), 3);
     }
 
     #[test]
@@ -545,12 +521,24 @@ mod tests {
     }
 
     #[test]
-    fn test_word_bytes_layout_matches_words() {
-        let dict = Dictionary::parse("CAT;50\nDOG;50\n").unwrap();
-        let list = dict.word_list(3).unwrap();
-        for (id, word) in list.words.iter().enumerate() {
-            for (pos, ch) in word.bytes().enumerate() {
-                assert_eq!(list.word_bytes[id * 3 + pos], ch - b'A');
+    fn letters_used_matches_reading_each_word() {
+        // One to four reads per word, with and without padding.
+        for len in [3, 7, 8, 9, 16, 17, 24, 31, 32] {
+            let letter = |word: usize, pos: usize| (word * 7 + pos * (word % 5 + 1)) % 26;
+            let spell = |word| (0..len).map(move |pos| (b'A' + letter(word, pos) as u8) as char);
+            let list = WordList::new(len, (0..200).map(|word| spell(word).collect()).collect());
+            for step in [1, 30, 200] {
+                let mut words = BitSet::new(200);
+                let mut expected = vec![0u32; len];
+                for word in (0..200).step_by(step) {
+                    words.set(word);
+                    for (pos, mask) in expected.iter_mut().enumerate() {
+                        assert_eq!(list.letters(word)[pos] as usize, letter(word, pos));
+                        *mask |= 1 << letter(word, pos);
+                    }
+                }
+                let used = list.letters_used(&CandidateSet::new(words));
+                assert_eq!(used[..len], expected);
             }
         }
     }
@@ -584,7 +572,7 @@ mod union_tests {
         for letter in 0..26 {
             masks.extend([1 << letter, all ^ (1 << letter)]);
         }
-        // Exhaust every packed group, alone and combined with the singleton Q.
+        // Every subset of every group, alone and with Q.
         for letters in UNION_GROUPS {
             for subset in 0..(1usize << letters.len()) {
                 let mask = letters.iter().enumerate().fold(0, |mask, (bit, letter)| {
@@ -611,25 +599,17 @@ mod union_tests {
                         }
                     }
                 }
-                let mut actual = vec![u64::MAX; expected.len()];
-                list.letter_union(pos, mask, &mut actual);
-                assert_eq!(actual, expected, "position {pos}, mask {mask:#x}");
                 let mut bits = list.all.clone();
                 let domain = bits.blocks_mut();
                 for (i, block) in domain.iter_mut().enumerate() {
                     *block &= 0x5555555555555555u64.rotate_left(i as u32);
                 }
-                let before: u32 = domain.iter().map(|b| b.count_ones()).sum();
                 let reference: Vec<u64> =
                     domain.iter().zip(&expected).map(|(d, f)| d & f).collect();
-                let mut domain = crate::domain::CandidateSet::new(bits);
-                let removed = list.intersect_letter_union(pos, mask, &mut domain);
-                assert_eq!(domain.bits().blocks(), reference);
-                assert_eq!(
-                    removed,
-                    before - reference.iter().map(|b| b.count_ones()).sum::<u32>()
-                );
-                assert_eq!(list.intersect_letter_union(pos, mask, &mut domain), 0);
+                let mut domain = CandidateSet::new(bits);
+                list.limit_letters(pos, mask, &mut domain);
+                let actual = domain.bits().blocks();
+                assert_eq!(actual, reference, "position {pos}, mask {mask:#x}");
             }
         }
     }
@@ -651,14 +631,12 @@ mod union_tests {
         let dict = dictionary();
         let list = dict.word_list(3).unwrap();
         let clone = list.clone();
-        let mut out = vec![0; list.all.blocks().len()];
-        list.letter_union(0, 1, &mut out);
+        list.limit_letters(0, 1, &mut CandidateSet::new(list.all.clone()));
         assert!(list.unions.iter().all(|cell| cell.get().is_none()));
         std::thread::scope(|scope| {
             for b in [list, &clone] {
                 scope.spawn(move || {
-                    let mut out = vec![0; b.all.blocks().len()];
-                    b.letter_union(1, 3, &mut out);
+                    b.limit_letters(1, 3, &mut CandidateSet::new(b.all.clone()));
                 });
             }
         });

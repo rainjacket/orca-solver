@@ -61,10 +61,10 @@ impl CandidateSet {
         self.count
     }
 
-    /// At most one word per block on average, counting empty blocks.
+    /// At most three words per block on average, counting empty blocks.
     #[inline]
     pub fn few_words(&self) -> bool {
-        self.count as usize <= self.bits.blocks().len()
+        self.count as usize <= 3 * self.bits.blocks().len()
     }
     /// Fewer than half of the blocks are nonempty.
     #[inline]
@@ -95,7 +95,12 @@ impl CandidateSet {
         self.active.iter().copied().find(|&i| shares(i))
     }
 
-    /// Enumerate the candidates in order.
+    /// The only candidate, if there is exactly one.
+    pub fn single(&self) -> Option<usize> {
+        self.iter().next().filter(|_| self.count == 1)
+    }
+    /// Enumerate the candidates in order. `for_each` is faster than a loop: it goes
+    /// block by block.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.active.iter().flat_map(|&i| {
             let i = i as usize;
@@ -158,19 +163,16 @@ impl CandidateSet {
     }
     /// Intersect with a single bitset using the same kernel as letter filtering.
     #[inline]
-    pub fn intersect(&mut self, filter: &[u64]) -> u32 {
-        debug_assert_eq!(filter.len(), self.bits.blocks().len());
-        self.intersect_sources::<1>(&[filter; 6])
+    pub fn intersect(&mut self, filter: &BitSet) {
+        self.intersect_sources::<1>(&[filter.blocks(); 6]);
     }
     #[inline]
-    pub(crate) fn intersect_union(&mut self, sources: &[&[u64]; 6], count: usize) -> u32 {
+    pub(crate) fn intersect_union(&mut self, sources: &[&[u64]; 6], count: usize) {
         match count {
             0 => {
-                let removed = self.count;
                 self.bits.blocks_mut().fill(0);
                 self.active.clear();
                 self.count = 0;
-                removed
             }
             1 => self.intersect_sources::<1>(sources),
             2 => self.intersect_sources::<2>(sources),
@@ -183,7 +185,7 @@ impl CandidateSet {
     }
     /// Keep source count static so dense loops can be unrolled/vectorized.
     #[inline]
-    fn intersect_sources<const N: usize>(&mut self, sources: &[&[u64]; 6]) -> u32 {
+    fn intersect_sources<const N: usize>(&mut self, sources: &[&[u64]; 6]) {
         let few_blocks = self.few_blocks();
         let blocks = self.bits.blocks_mut();
         let mut removed = 0;
@@ -206,7 +208,6 @@ impl CandidateSet {
             }
         }
         self.count -= removed;
-        removed
     }
 }
 
@@ -256,7 +257,6 @@ mod tests {
                         random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
                         *b &= random;
                     }
-                    let before = reference.count_ones();
                     let shared: Vec<_> = d.iter().filter(|&i| filter.test(i)).collect();
                     assert_eq!(d.count_in(&filter) as usize, shared.len());
                     for hint in 0..filter.blocks().len() as u32 {
@@ -266,17 +266,15 @@ mod tests {
                         let expected = blocks.find(|&i| i == hint).or(first);
                         assert_eq!(found, expected);
                     }
-                    reference.and_with(&filter);
-                    assert_eq!(
-                        d.intersect(filter.blocks()),
-                        before - reference.count_ones()
-                    );
+                    let pairs = reference.blocks_mut().iter_mut().zip(filter.blocks());
+                    pairs.for_each(|(a, b)| *a &= b);
+                    d.intersect(&filter);
                     assert_eq!(d.bits(), &reference);
                     check(&d);
                 }
                 d = root;
                 check(&d);
-                d.intersect(BitSet::new(len).blocks());
+                d.intersect(&BitSet::new(len));
                 check(&d);
                 assert_eq!(d.count(), 0);
             }
@@ -295,7 +293,7 @@ mod tests {
                 if stride != usize::MAX {
                     (0..len).step_by(stride).for_each(|i| filter.set(i));
                 }
-                d.intersect(filter.blocks());
+                d.intersect(&filter);
             }
             assert_eq!(d.count(), 0);
             while let Some((bits, snapshot)) = saved.pop() {
@@ -352,7 +350,6 @@ mod tests {
                     initial.set(i);
                 }
                 let mut d = CandidateSet::new(initial.clone());
-                let before = d.count();
                 let expected: Vec<u64> = initial
                     .blocks()
                     .iter()
@@ -364,11 +361,9 @@ mod tests {
                         word & filter
                     })
                     .collect();
-                let removed = b.intersect_letter_union(1, mask, &mut d);
+                b.limit_letters(1, mask, &mut d);
                 check(&d);
                 assert_eq!(d.bits().blocks(), expected);
-                assert_eq!(removed, before - d.count());
-                assert_eq!(b.intersect_letter_union(1, mask, &mut d), 0);
             }
         }
     }
