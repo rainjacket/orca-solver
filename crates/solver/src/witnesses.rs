@@ -2,18 +2,11 @@
 use orca_core::bitset::{letters, BitSet};
 use orca_core::dict::WordList;
 
-const UNKNOWN: u32 = u32::MAX;
-
-/// Supporting word IDs for one fixed directed crossing in one dictionary.
-/// Not trailed: every hit is revalidated against the current candidate domain.
-#[derive(Clone)]
+/// For one crossing of one slot, a block of the word list to check first for each
+/// letter: the one that last held a word supporting it. Not trailed: it is only a hint,
+/// checked against the current domain every time.
+#[derive(Clone, Default)]
 pub(crate) struct Witnesses([u32; 26]);
-
-impl Default for Witnesses {
-    fn default() -> Self {
-        Self([UNKNOWN; 26])
-    }
-}
 
 impl Witnesses {
     /// Return exact support among `allowed`, a conservative viable-letter bound.
@@ -26,28 +19,20 @@ impl Witnesses {
         pos: usize,
         allowed: u32,
     ) -> u32 {
+        let domain = domain.blocks();
         let mut result = 0;
         for letter in letters(allowed) {
-            let cached = &mut self.0[letter];
-            if *cached != UNKNOWN && domain.test(*cached as usize) {
+            let with_letter = list.letter_bits[pos][letter].blocks();
+            let witness = &mut self.0[letter];
+            let block = *witness as usize;
+            if domain[block] & with_letter[block] != 0 {
                 result |= 1 << letter;
                 continue;
             }
-            *cached = UNKNOWN;
-            for (block, (&a, &b)) in domain
-                .blocks()
-                .iter()
-                .zip(list.letter_bits[pos][letter].blocks())
-                .enumerate()
-            {
-                let overlap = a & b;
-                if overlap != 0 {
-                    let word = block * 64 + overlap.trailing_zeros() as usize;
-                    assert!(word < UNKNOWN as usize);
-                    *cached = word as u32;
-                    result |= 1 << letter;
-                    break;
-                }
+            let mut blocks = domain.iter().zip(with_letter);
+            if let Some(block) = blocks.position(|(a, b)| a & b != 0) {
+                *witness = block as u32;
+                result |= 1 << letter;
             }
         }
         result
@@ -75,5 +60,28 @@ mod tests {
         let mut sibling = b.all.clone();
         sibling.blocks_mut()[0] &= !1;
         assert_eq!(w.letters(&sibling, b, 0, 3), 3);
+    }
+    #[test]
+    fn a_block_stays_a_witness_while_any_of_its_words_remains() {
+        // 100 words: block 0 holds AAA to ACL, block 1 the rest. All start with A.
+        let letter = |i: usize| (b'A' + i as u8) as char;
+        let words = (0..100).map(|i| format!("A{}{};1\n", letter(i / 26), letter(i % 26)));
+        let dict = Dictionary::parse(&words.collect::<String>()).unwrap();
+        let list = dict.word_list(3).unwrap();
+        let mut w = Witnesses::default();
+        let mut d = list.all.clone();
+        d.blocks_mut()[0] = 0;
+        assert_eq!(w.letters(&d, list, 0, 1), 1);
+        assert_eq!(w.0[0], 1);
+        // Block 0 has words again, but block 1 still works and is kept.
+        d = list.all.clone();
+        d.blocks_mut()[1] = 1 << 35;
+        assert_eq!(w.letters(&d, list, 0, 1), 1);
+        assert_eq!(w.0[0], 1);
+        d.blocks_mut()[1] = 0;
+        assert_eq!(w.letters(&d, list, 0, 1), 1);
+        assert_eq!(w.0[0], 0);
+        d.blocks_mut()[0] = 0;
+        assert_eq!(w.letters(&d, list, 0, 1), 0);
     }
 }

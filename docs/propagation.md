@@ -35,11 +35,11 @@ at its crossing positions and limit the crossing slots to them:
 - **At most 2 candidates per block of the slot's list:** iterate the remaining word IDs once, accumulating
   letter masks for all crossing positions. The iterator visits indexed nonempty
   64-bit blocks, then enumerates their set bits. This path
-  refreshes the stored masks but does not populate witness IDs.
+  refreshes the stored masks but does not update witnesses.
 - **More than that:** check only letters in the position's mask. For each
-  letter, first test whether its cached supporting word is still in the domain.
-  If not, scan the domain AND the position/letter index until finding a supporting
-  word, or exhaust the intersection and remove that letter from the result.
+  letter, first check the block where a supporting word was last found.
+  If it has none now, scan the domain AND the position/letter index until finding a
+  supporting word, or exhaust the intersection and remove that letter from the result.
 
 The result is exact on either path. Moving across the cutoff is safe: masks stay
 valid and every reused witness is checked, including after small-domain work.
@@ -99,7 +99,7 @@ markers are not used; existing per-level snapshot deduplication is unchanged.
 | Cache | Meaning | Lifetime and backtracking |
 |---|---|---|
 | Per-domain position mask | Allowed letters, an upper bound on the viable ones; exact at crossings after discovery | Persists across propagation calls; saved and restored with its domain |
-| Per-directed-arc witness IDs | One supporting word per letter, or unknown | Persists across calls and backtracks; validate membership on every reuse |
+| Per-directed-arc witnesses | The block to check first for each letter | Persists across calls and backtracks; checked against the current domain on every use |
 
 Witnesses carry only positive support. Absence is stored in the domain's mask,
 not as a persistent failure in the witness cache. No epochs, separate negative
