@@ -1,6 +1,5 @@
-//! AC-3 constraint propagation with priority queue (smallest domain first).
-//! Find which letters a slot still supports, then limit its crossings to them. The
-//! crossing slots drop words when their own turn comes.
+//! Constraint propagation: when a slot loses words, limit the slots that cross it to the
+//! letters it still has.
 
 use crate::constraint::{ConstraintGraph, Link};
 use orca_core::bitset::{letters, ALL_LETTERS};
@@ -10,14 +9,15 @@ use orca_core::grid::{Grid, SlotPos};
 use crate::state::{SlotDomain, SolverState, MAX_SLOT_LEN};
 use crate::word_lists::WordLists;
 
-/// Propagate arc consistency (AC-3) from the queued slots.
+/// Propagate from the queued slots until nothing changes (AC-3). Returns false if some
+/// slot has no words left.
 ///
-/// When a slot's domain shrinks, each of its crossings may allow fewer letters. Find
-/// which are still possible, then keep only the neighbor's words that fit them, until
-/// nothing changes. Processes the smallest domains first to detect wipeouts early.
-/// The order affects only speed: the final domains are the same.
+/// For each slot, drop the words ruled out by its waiting limits, find the letters it
+/// still has at each crossing, and limit the crossing slots to them. Those drop words
+/// when their own turn comes.
 ///
-/// Returns true if all domains are consistent, false if a domain was wiped out.
+/// Slots expected to have the fewest words go first, to find contradictions early. The
+/// order affects only speed, not the result.
 pub(crate) fn propagate(
     state: &mut SolverState,
     graph: &ConstraintGraph,
@@ -47,7 +47,7 @@ pub(crate) fn propagate(
 }
 
 /// Find the letters a slot's candidates have at each crossing, and narrow its masks to
-/// them.
+/// them. Returns the masks.
 #[inline]
 fn discover_crossing_letters(
     state: &mut SolverState,
@@ -63,22 +63,22 @@ fn discover_crossing_letters(
         masks[..len].copy_from_slice(&list.letters_used(candidates)[..len]);
     } else {
         for &Link { id, pos, .. } in &graph.links[slot_id] {
-            // Every candidate has an allowed letter, so if only one is, they all have it.
+            // If only one letter is allowed, every candidate has it.
             if !masks[pos].is_power_of_two() {
                 masks[pos] = state.prop_witnesses[id].letters(candidates, list, pos, masks[pos]);
             }
         }
     }
 
-    // This needs no snapshot. If candidates have changed at this decision level, the
-    // domain was saved before that, masks included. If not, the narrower masks are also
-    // right for the parent.
+    // This doesn't require saving the domain. If its candidates have changed at this
+    // decision level, it was saved before that, masks included. If not, the narrower masks
+    // are also right for the level above.
     domain.letter_masks = masks;
     masks
 }
 
-/// How many candidates have each of the letters `among` at a position. Counts of other
-/// letters are unspecified.
+/// How many candidates have each of the letters in `among` at a position. The counts of
+/// other letters are unspecified.
 #[inline]
 pub(crate) fn letter_counts_at(
     domain: &SlotDomain,
@@ -108,8 +108,8 @@ pub(crate) fn letters_at(domain: &SlotDomain, list: &WordList, pos: usize) -> u3
     present.fold(0, |mask, letter| mask | 1 << letter)
 }
 
-/// Initial propagation: apply pre-filled letter constraints to all slots.
-/// Returns false if any slot has no valid candidates after filtering.
+/// Limit every slot to the letters given in the grid, and propagate. Returns false if some
+/// slot has no words left.
 pub(crate) fn initial_propagate(
     state: &mut SolverState,
     graph: &ConstraintGraph,
@@ -120,9 +120,8 @@ pub(crate) fn initial_propagate(
         if !slot.constrained {
             continue;
         }
-        // Propagate from every constrained slot, not just those with a pattern: a
-        // domain that is narrow from the start (e.g. a length with a single word)
-        // constrains its crossings just as much, and nothing else would enqueue it.
+        // Slots without given letters matter too. If few words have a slot's length, that
+        // alone can limit the slots that cross it.
         state.enqueue(slot_id);
         for (pos, &allowed) in slot.pattern.iter().enumerate() {
             if let Some(allowed) = allowed {
@@ -133,11 +132,11 @@ pub(crate) fn initial_propagate(
     propagate(state, graph, lists)
 }
 
-/// Enforce cell-level symmetry: letter(cell_a) ≤ letter(cell_b).
+/// Enforce letter(cell_a) ≤ letter(cell_b), and propagate. Must follow a successful
+/// propagation, so that both cells have letters left.
 ///
-/// Assumes propagation has just succeeded, so both cells have letters left. Returns
-/// whether the cells are now tied, both limited to the same single letter, or `None` if
-/// some slot has no words left.
+/// Returns whether the cells are tied, both limited to the same single letter, or `None`
+/// if some slot has no words left.
 pub(crate) fn enforce_cell_symmetry(
     state: &mut SolverState,
     graph: &ConstraintGraph,
@@ -186,14 +185,13 @@ mod tests {
     fn test_compute_possible_letters() {
         let dict = test_dict();
         let list = dict.word_list(3).unwrap();
-        // Full domain: all 16 words
         let domain = SlotDomain::new(list.all.clone());
 
-        // Position 0: first letters of all words (A, C, D, O, R, T)
+        // The words start with A, C, D, O, R or T.
         let letters = letters_at(&domain, list, 0);
-        assert!(letters & (1 << 0) != 0, "A should be possible at pos 0"); // A (ACE, AGE, ARC, ATE)
-        assert!(letters & (1 << 2) != 0, "C should be possible at pos 0"); // C (CAT, CAR, COT)
-        assert!(letters & (1 << 3) != 0, "D should be possible at pos 0"); // D (DOG, DOT)
+        assert!(letters & (1 << 0) != 0, "A should be possible at pos 0");
+        assert!(letters & (1 << 2) != 0, "C should be possible at pos 0");
+        assert!(letters & (1 << 3) != 0, "D should be possible at pos 0");
         assert!(
             letters & (1 << 25) == 0,
             "Z should not be possible at pos 0"
@@ -207,10 +205,8 @@ mod tests {
         let domain = SlotDomain::new(list.all.clone());
 
         let counts = letter_counts_at(&domain, list, 0, ALL_LETTERS);
-        // Sum of all counts at position 0 should equal total words
         let total: u32 = counts.iter().sum();
         assert_eq!(total, 16, "Letter counts at pos 0 should sum to word count");
-        // C starts 3 words: CAT, CAR, COT
         assert_eq!(counts[2], 3, "C should start 3 words");
     }
 
@@ -267,6 +263,7 @@ mod tests {
         }
     }
 
+    /// Narrow the masks to the letters the candidates have, checking that none was missing.
     fn refresh(state: &mut SolverState, list: &WordList) {
         let d = &mut state.domains[0];
         let used = list.letters_used(d.candidates());
@@ -275,6 +272,7 @@ mod tests {
         }
         d.letter_masks[..3].copy_from_slice(&used[..3]);
     }
+
     #[test]
     fn nested_backtracking_restores_masks_and_candidates_together() {
         let dict = words_in_order(26, 4097);
@@ -303,6 +301,7 @@ mod tests {
         refresh(&mut state, b);
         assert_eq!(clone.domains[0].letter_masks[1], 2);
     }
+
     #[test]
     fn refinement_without_candidate_changes_needs_no_new_snapshot() {
         let dict = words_in_order(26, 4097);
@@ -313,7 +312,7 @@ mod tests {
         assert!(state.trail.is_empty());
         state.pop_level();
         refresh(&mut state, b);
-        // A later candidate change must capture the already-refined parent mask.
+        // Saving before a later change must include the narrowed masks.
         let masks = state.domains[0].letter_masks;
         state.push_level();
         state.save_domain(0);
@@ -324,6 +323,7 @@ mod tests {
         refresh(&mut state, b);
     }
 
+    /// Every mask allows the letters its slot has, and every word fits its crossings.
     fn assert_matches_words(state: &SolverState, graph: &ConstraintGraph, lists: &WordLists) {
         let sources = graph.links.iter().enumerate();
         let links = sources.flat_map(|(source, links)| links.iter().map(move |l| (source, l)));
@@ -342,7 +342,6 @@ mod tests {
         }
     }
 
-    /// The masks are the whole state: a domain holds exactly the words that fit them.
     #[test]
     fn domains_hold_exactly_the_words_that_fit_their_masks() {
         let dict = open_square_dict();
@@ -400,7 +399,7 @@ mod tests {
             state.enqueue(0);
             assert!(propagate(&mut state, &graph, &lists));
             assert_matches_words(&state, &graph, &lists);
-            // Clear all discovery caches in a clone and ensure the exact same fixpoint.
+            // Starting over without masks or witnesses must give the same result.
             let mut fresh = state.clone();
             fresh.prop_witnesses.clear();
             for domain in &mut fresh.domains {
@@ -411,7 +410,7 @@ mod tests {
             for (a, b) in state.domains.iter().zip(&fresh.domains) {
                 assert_eq!(a.candidates().bits(), b.candidates().bits());
             }
-            // Failure must not leave negative knowledge behind after backtracking.
+            // A contradiction must leave nothing behind after backtracking.
             state.push_level();
             state.save_domain(0);
             state.domains[0].intersect(&BitSet::new(729));

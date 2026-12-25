@@ -1,29 +1,31 @@
-//! Candidate storage. Mutations keep bits, count, and nonempty-block index together.
+//! Sets of candidate words.
 //!
-//! Two rules pick the fastest way to go through a domain:
+//! Two rules pick the fastest way to go through a set:
 //! - `few_words`: read the words themselves instead of combining bitsets.
 //! - `few_blocks`: combine bitsets only at the nonempty blocks instead of at all of
 //!   them. Visiting all is wasteful but simple enough to vectorize.
+
 use crate::bitset::{bits, BitSet};
 
-/// A word domain with an exact index of its nonzero 64-bit blocks.
-/// Cloning restores all derived metadata together with the candidate bits.
+/// A set of word ids that keeps track of its size and of which blocks are nonempty.
 #[derive(Debug, Clone)]
 pub struct CandidateSet {
     bits: BitSet,
     count: u32,
+    /// Indices of the nonempty blocks, in order.
     active: Vec<u32>,
 }
 
-/// Stack of saved nonempty blocks, shared by all snapshots of a search so that
-/// saving a domain does not allocate once the stack has grown.
+/// The nonempty blocks of saved sets. All of a search's snapshots share one stack, so
+/// that saving does not allocate once the stack has grown.
 #[derive(Debug, Clone, Default)]
 pub struct BlockStack {
+    /// The position of each block in its set.
     index: Vec<u32>,
     words: Vec<u64>,
 }
 
-/// Handle to one `CandidateSet` saved on a `BlockStack`.
+/// One `CandidateSet` saved on a `BlockStack`.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     start: usize,
@@ -54,9 +56,11 @@ impl CandidateSet {
             active,
         }
     }
+
     pub fn bits(&self) -> &BitSet {
         &self.bits
     }
+
     pub fn count(&self) -> u32 {
         self.count
     }
@@ -66,11 +70,13 @@ impl CandidateSet {
     pub fn few_words(&self) -> bool {
         self.count as usize <= 3 * self.bits.blocks().len()
     }
+
     /// Fewer than half of the blocks are nonempty.
     #[inline]
     fn few_blocks(&self) -> bool {
         self.active.len() * 2 < self.bits.blocks().len()
     }
+
     /// How many candidates are in `other`.
     #[inline]
     pub fn count_in(&self, other: &BitSet) -> u32 {
@@ -83,6 +89,7 @@ impl CandidateSet {
             pairs.map(|(a, b)| (a & b).count_ones()).sum()
         }
     }
+
     /// A block with a candidate that is in `other`, trying block `hint` first.
     /// A search that can stop early gains nothing from visiting all blocks.
     #[inline]
@@ -99,6 +106,7 @@ impl CandidateSet {
     pub fn single(&self) -> Option<usize> {
         self.iter().next().filter(|_| self.count == 1)
     }
+
     /// Enumerate the candidates in order. `for_each` is faster than a loop: it goes
     /// block by block.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
@@ -107,6 +115,7 @@ impl CandidateSet {
             bits(self.bits.blocks()[i]).map(move |bit| i * 64 + bit)
         })
     }
+
     /// Push the nonempty blocks onto `stack`.
     #[inline]
     pub fn save(&self, stack: &mut BlockStack) -> Snapshot {
@@ -122,6 +131,7 @@ impl CandidateSet {
             count: self.count,
         }
     }
+
     /// Become the saved set, whatever this set holds now. Unlike `restore`, the
     /// snapshot stays on `stack`, so it can be loaded again.
     pub fn load(&mut self, stack: &BlockStack, snapshot: &Snapshot) {
@@ -137,11 +147,11 @@ impl CandidateSet {
         }
         self.count = snapshot.count;
     }
+
     /// Pop the most recent snapshot off `stack` and return to it.
     ///
-    /// Candidates are only ever removed after a save, so every block that is
-    /// nonempty now was also saved. Writing back the saved blocks is therefore
-    /// a full restore; blocks outside the snapshot are already zero.
+    /// Candidates must only have been removed since. Any block that is nonempty now was
+    /// then saved too, so writing back the saved blocks restores everything.
     #[inline]
     pub fn restore(&mut self, stack: &mut BlockStack, snapshot: Snapshot) {
         let index = &stack.index[snapshot.start..];
@@ -161,11 +171,14 @@ impl CandidateSet {
         stack.index.truncate(snapshot.start);
         stack.words.truncate(snapshot.start);
     }
-    /// Intersect with a single bitset using the same kernel as letter filtering.
+
+    /// Keep only the candidates in `filter`.
     #[inline]
     pub fn intersect(&mut self, filter: &BitSet) {
         self.intersect_sources::<1>(&[filter.blocks(); 6]);
     }
+
+    /// Keep only the candidates in at least one of the first `count` sources.
     #[inline]
     pub(crate) fn intersect_union(&mut self, sources: &[&[u64]; 6], count: usize) {
         match count {
@@ -183,7 +196,9 @@ impl CandidateSet {
             _ => unreachable!(),
         }
     }
-    /// Keep source count static so dense loops can be unrolled/vectorized.
+
+    /// The number of sources is fixed at compile time so that visiting all blocks can be
+    /// vectorized.
     #[inline]
     fn intersect_sources<const N: usize>(&mut self, sources: &[&[u64]; 6]) {
         let few_blocks = self.few_blocks();
@@ -211,6 +226,7 @@ impl CandidateSet {
     }
 }
 
+/// One block of the union of the first `N` sources.
 #[inline]
 fn union_at<const N: usize>(sources: &[&[u64]; 6], i: usize) -> u64 {
     let mut filter = 0;
@@ -223,6 +239,7 @@ fn union_at<const N: usize>(sources: &[&[u64]; 6], i: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn check(d: &CandidateSet) {
         let expected: Vec<_> = d
             .bits
@@ -238,10 +255,11 @@ mod tests {
             d.bits.iter_ones().collect::<Vec<_>>()
         );
     }
+
     #[test]
     fn dense_sparse_and_tail_blocks_match_reference() {
         for len in [0, 1, 63, 64, 65, 255, 256, 257, 4097] {
-            // Strides 127 to 129 straddle the point where half of the blocks are nonempty.
+            // Half of the blocks are nonempty at stride 128.
             for stride in [1, 5, 64, 127, 128, 129, 1000] {
                 let mut initial = BitSet::new(len);
                 for i in (0..len).step_by(stride) {
@@ -280,6 +298,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn nested_snapshots_restore_bits_count_and_index() {
         for len in [0, 1, 64, 65, 4097] {
@@ -304,6 +323,7 @@ mod tests {
             assert!(stack.index.is_empty() && stack.words.is_empty());
         }
     }
+
     #[test]
     fn load_replaces_unrelated_contents() {
         let every = |stride| {
@@ -322,6 +342,7 @@ mod tests {
             check(&d);
         }
     }
+
     #[test]
     fn grouped_filters_match_independent_letter_unions() {
         let text: String = (0..4097)

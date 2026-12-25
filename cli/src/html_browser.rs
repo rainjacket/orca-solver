@@ -1,11 +1,8 @@
-//! Self-contained HTML solution browser generator.
-//!
-//! Generates a single HTML file with embedded CSS and JS that lets users
-//! browse, group, and vote on crossword fill solutions.
+//! The solution browser: a single HTML file for looking through fills and marking them.
 
 use anyhow::{Context, Result};
 
-/// Escape a string for embedding in JSON.
+/// Write a string as a JSON string, with quotes.
 fn escape_json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -38,7 +35,7 @@ fn solutions_to_json(solutions: &[String]) -> String {
     json
 }
 
-/// Generate a self-contained HTML solution browser file.
+/// Write the solution browser for some solutions to a file.
 pub fn generate_html_browser(
     solutions: &[String],
     grid_rows: usize,

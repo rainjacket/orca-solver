@@ -1,18 +1,22 @@
-//! Performance counters for the solver (nodes, backtracks, propagations, etc.).
+//! Search statistics.
 
 use std::fmt;
 use std::time::Instant;
 
-/// Performance counters for the solver.
+/// Counters for what a search did.
 #[derive(Debug, Clone, Default)]
 pub struct SolverStats {
+    /// States visited, each of which is a cell to branch on or a complete fill.
     pub nodes: u64,
+    /// Letters tried that left some slot without words.
     pub backtracks: u64,
+    /// Times a slot lost words during propagation.
     pub propagations: u64,
+    /// Times propagation left a slot without words.
     pub wipeouts: u64,
+    /// Valid fills found.
     pub solutions: u64,
-    /// Leaf fills rejected by validation: duplicate words, plus shared-substring
-    /// violations when `--disallow-shared-substring` is active.
+    /// Complete fills rejected for a repeated word or a shared substring.
     pub rejected: u64,
     pub start_time: Option<Instant>,
 }
@@ -28,8 +32,7 @@ impl SolverStats {
             .unwrap_or(0.0)
     }
 
-    /// Merge counters from another stats instance into this one.
-    /// Does not modify start_time.
+    /// Add the counters of another search. Leaves `start_time` alone.
     pub fn merge(&mut self, other: &SolverStats) {
         self.nodes += other.nodes;
         self.backtracks += other.backtracks;

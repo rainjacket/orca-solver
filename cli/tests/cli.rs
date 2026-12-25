@@ -1,7 +1,4 @@
-//! End-to-end smoke tests for the `orca` binary, run against the committed
-//! sample grids and `dictionaries/test_small.dict`. Each invocation uses a
-//! temporary working directory so generated solution-browser files never
-//! land in the repository.
+//! Runs the `orca` command on the sample grids with `dictionaries/test_small.dict`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -21,6 +18,7 @@ fn dict() -> String {
         .to_string()
 }
 
+/// Run in a temporary directory, since `orca fill` writes a solution browser there.
 fn orca(args: &[&str]) -> Output {
     let cwd = std::env::temp_dir().join(format!("orca_cli_test_{}", std::process::id()));
     std::fs::create_dir_all(&cwd).expect("create temp cwd");

@@ -1,17 +1,17 @@
-//! Positive-only witnesses; snapshot-backed masks carry negative knowledge.
+//! Remembers where each letter was last found, so that propagation can check there first.
+
 use orca_core::bitset::letters;
 use orca_core::dict::WordList;
 use orca_core::domain::CandidateSet;
 
-/// For one crossing of one slot, a block of the word list to check first for each
-/// letter: the one that last held a word supporting it. Not trailed: it is only a hint,
-/// checked against the current domain every time.
+/// For one crossing of one slot, the block where each letter was last found among the
+/// candidates. This is only a hint, checked before use, so backtracking leaves it alone.
 #[derive(Clone, Default)]
 pub(crate) struct Witnesses([u32; 26]);
 
 impl Witnesses {
-    /// Return exact support among `allowed`, a conservative viable-letter bound.
-    /// Missing support is recorded in the caller's mask, never persisted here.
+    /// Which of the `allowed` letters the candidates have at `pos`, as a mask. Letters that
+    /// aren't found are not recorded here, since backtracking can bring them back.
     #[inline]
     pub(crate) fn letters(
         &mut self,
@@ -36,6 +36,7 @@ impl Witnesses {
 mod tests {
     use super::*;
     use orca_core::{bitset::BitSet, dict::Dictionary};
+
     fn letters(
         w: &mut Witnesses,
         words: &BitSet,
@@ -45,6 +46,7 @@ mod tests {
     ) -> u32 {
         w.letters(&CandidateSet::new(words.clone()), list, pos, allowed)
     }
+
     #[test]
     fn restored_masks_rediscover_letters_with_stale_witnesses() {
         let dict = Dictionary::parse("AAA;1\nAAB;1\nBAA;1\n").unwrap();
@@ -56,13 +58,14 @@ mod tests {
         assert_eq!(letters(&mut w, &d, b, 0, 3), 3);
         d.blocks_mut()[0] &= !2;
         assert_eq!(letters(&mut w, &d, b, 0, 3), 2);
-        // Restored masks allow A again; its previous failed search isn't reused.
+        // After backtracking, A is found again.
         assert_eq!(letters(&mut w, &b.all, b, 0, 3), 3);
-        // A positive witness eliminated in a sibling branch must be replaced.
+        // A sibling branch has lost the word that A was last found in.
         let mut sibling = b.all.clone();
         sibling.blocks_mut()[0] &= !1;
         assert_eq!(letters(&mut w, &sibling, b, 0, 3), 3);
     }
+
     #[test]
     fn a_block_stays_a_witness_while_any_of_its_words_remains() {
         // 100 words: block 0 holds AAA to ACL, block 1 the rest. All start with A.

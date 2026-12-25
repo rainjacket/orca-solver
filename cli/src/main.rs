@@ -1,3 +1,5 @@
+//! The `orca` command.
+
 mod html_browser;
 
 use std::io::{IsTerminal, Write};
@@ -136,17 +138,14 @@ fn main() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Interactive mode
-// ---------------------------------------------------------------------------
-
+/// `orca fill` without arguments: ask for the inputs one by one.
 fn interactive_fill() -> Result<()> {
     use dialoguer::{Confirm, Input};
 
     eprintln!("Orca Interactive Mode");
     eprintln!("=====================\n");
 
-    // 1. Grid file — load eagerly to validate and inform later prompts
+    // Load each file right away, to report problems before asking for more.
     let grid_path: String = Input::new()
         .with_prompt("Grid file path (.grid or .txt)")
         .interact_text()?;
@@ -161,7 +160,6 @@ fn interactive_fill() -> Result<()> {
         grid.crossings.len()
     );
 
-    // 2. Dictionary — load eagerly to validate and show stats
     let dict_path: String = Input::new()
         .with_prompt("Dictionary/wordlist file path")
         .interact_text()?;
@@ -170,25 +168,21 @@ fn interactive_fill() -> Result<()> {
     let dict = Dictionary::load(&dict_path).context("Failed to load dictionary")?;
     eprintln!("  Loaded: {} words\n", dict.total_words());
 
-    // 3. Threads
     let threads: usize = Input::new()
         .with_prompt("Number of threads (1 = sequential)")
         .default(1)
         .interact_text()?;
 
-    // 4. Max solutions
     let max_solutions: u64 = Input::new()
         .with_prompt("Max solutions (0 = unlimited)")
         .default(0u64)
         .interact_text()?;
 
-    // 5. Shared substring constraint
     let disallow_shared_substring: usize = Input::new()
         .with_prompt("Disallow shared substring length (0 = disabled)")
         .default(6usize)
         .interact_text()?;
 
-    // 6. Symmetry break (only if grid has diagonal symmetry)
     let symmetry_break_cells = if grid.has_diagonal_symmetry() {
         let use_sym = Confirm::new()
             .with_prompt(
@@ -218,7 +212,8 @@ fn interactive_fill() -> Result<()> {
     run_fill(&grid, &dict, config, threads, true)
 }
 
-/// Expand `~` at the start of a path to the user's home directory.
+/// Expand `~/` at the start of a path. A shell does this for arguments, but not for typed
+/// answers.
 fn expand_path(s: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -228,7 +223,7 @@ fn expand_path(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Find the first pair of diagonally mirrored cells suitable for symmetry breaking.
+/// Find the first two cells that mirror each other across the diagonal and need letters.
 fn find_mirrored_cells(grid: &Grid) -> Option<(SlotPos, SlotPos)> {
     let mut above_diagonal = (0..grid.rows).flat_map(|r| (r + 1..grid.cols).map(move |c| (r, c)));
     above_diagonal.find_map(|(r, c)| {
@@ -239,10 +234,6 @@ fn find_mirrored_cells(grid: &Grid) -> Option<(SlotPos, SlotPos)> {
         resolve_cell(grid, r, c).zip(resolve_cell(grid, c, r))
     })
 }
-
-// ---------------------------------------------------------------------------
-// Fill command
-// ---------------------------------------------------------------------------
 
 /// Parse "r1,c1,r2,c2" into two cells of the grid.
 fn parse_symmetry_break(s: &str, grid: &Grid) -> Result<(SlotPos, SlotPos)> {
@@ -290,7 +281,7 @@ fn cmd_fill(grid_path: &Path, dict_path: &Path, args: &FillArgs) -> Result<()> {
     run_fill(&grid, &dict, config, args.threads, !args.no_browser)
 }
 
-/// Print grid/dict summary and warnings before starting a fill.
+/// Describe the search, and warn about slots that no word can fill.
 fn print_fill_header(grid: &Grid, dict: &Dictionary, config: &SearchConfig, threads: usize) {
     eprintln!(
         "Grid: {}x{}, {} slots, {} crossings",
@@ -336,7 +327,7 @@ fn run_fill(
     print_fill_header(grid, dict, &config, threads);
     let live_display = threads > 1 && std::io::stderr().is_terminal();
     if live_display {
-        // It replaces the per-node progress lines.
+        // It replaces the regular progress lines.
         config.progress_interval = 0;
     }
     // Printing solutions between redraws of the live display would garble both,
@@ -394,7 +385,6 @@ fn run_fill(
     }
     eprintln!("Final stats: {}", stats);
 
-    // Generate HTML browser if we have solutions
     if !solutions.is_empty() && browser {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -408,11 +398,7 @@ fn run_fill(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Live progress display
-// ---------------------------------------------------------------------------
-
-/// Format elapsed seconds as a human-readable duration.
+/// Format seconds for display (75.2 -> "1m15s").
 fn format_elapsed(secs: f64) -> String {
     if secs < 60.0 {
         format!("{:.1}s", secs)
@@ -443,7 +429,7 @@ fn print_solution(number: u64, grid_text: &str) {
     println!("--- Solution {number} ---\n{grid_text}\n");
 }
 
-/// Clear N lines of previously printed terminal output.
+/// Erase the last `lines` lines printed to the terminal.
 fn clear_display(stderr: &mut std::io::Stderr, lines: u16) {
     if lines > 0 {
         execute!(
@@ -478,7 +464,6 @@ fn show_progress(progress: &ParallelProgress) {
 
         clear_display(&mut stderr, lines_printed);
 
-        // Progress bar
         let pct = (completed as f64 / total as f64 * 100.0).min(100.0);
         let bar_width = 30;
         let filled = (pct / 100.0 * bar_width as f64) as usize;
@@ -505,10 +490,9 @@ fn show_progress(progress: &ParallelProgress) {
             format_count(nps as u64),
         );
 
-        // Per-thread info
         let mut count = 1u16;
-        // Truncate to terminal width: a wrapped line would break the
-        // MoveUp bookkeeping and leave stale rows behind.
+        // Cut lines at the terminal width. If one wrapped, `clear_display` would miss part of
+        // the display.
         let width = crossterm::terminal::size()
             .map(|(w, _)| w as usize)
             .unwrap_or(120);
@@ -530,10 +514,7 @@ fn show_progress(progress: &ParallelProgress) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Info & validate commands
-// ---------------------------------------------------------------------------
-
+/// `orca info`
 fn cmd_info(grid_path: PathBuf, dict_path: PathBuf) -> Result<()> {
     let grid = Grid::load(&grid_path).context("Failed to load grid")?;
     let dict = Dictionary::load(&dict_path).context("Failed to load dictionary")?;
@@ -583,6 +564,7 @@ fn cmd_info(grid_path: PathBuf, dict_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// `orca validate-dict`
 fn cmd_validate_dict(dict_path: PathBuf) -> Result<()> {
     let issues = Dictionary::validate(&dict_path)?;
 

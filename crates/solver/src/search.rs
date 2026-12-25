@@ -1,4 +1,4 @@
-//! Branching search with explicit stack and mid-search splitting.
+//! The depth-first search, which can hand off part of its work by splitting.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,33 +15,34 @@ use crate::problem::Problem;
 use crate::state::SolverState;
 use crate::stats::SolverStats;
 
-/// Search configuration for the solver.
+/// Options for a search.
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
-    /// Maximum number of solutions to find (0 = unlimited).
+    /// Stop after this many solutions (0 = no limit).
     pub max_solutions: u64,
-    /// Report progress every N nodes (0 = no progress reporting).
+    /// Print progress to stderr every this many nodes (0 = never). Ignored by the parallel
+    /// search.
     pub progress_interval: u64,
-    /// Symmetry breaking: enforce letter(cell_a) ≤ letter(cell_b) during propagation.
-    /// If they are equal, the next cell of cell_a's slot and its mirror image decide.
+    /// Find only one of each pair of mirrored fills, the one where the first cell's letter
+    /// comes before the second's. If they are equal, the next cell of the first one's slot
+    /// and its mirror image decide.
     ///
-    /// Sound only when the two cells are a diagonal mirror pair on a grid whose
-    /// transpose is fill-equivalent (see `Grid::has_diagonal_symmetry`); with
-    /// arbitrary cells this prunes valid solutions.
+    /// The cells must mirror each other across the main diagonal, in a grid with
+    /// [`Grid::has_diagonal_symmetry`]. Otherwise, solutions are lost.
     pub symmetry_break_cells: Option<(SlotPos, SlotPos)>,
     /// Reject fills in which two entries share a substring of this length or longer
-    /// (0 = allow). Repeated words are always rejected.
+    /// (0 = allow any). Repeated words are always rejected.
     pub disallow_shared_substring: usize,
-    /// Split timeout in seconds (0 = disabled). When exceeded, remaining work
-    /// at ALL stack frames is split into sub-partitions.
+    /// Split after this many seconds (0 = never): hand off all untried letters as
+    /// partitions instead of searching them.
     pub split_timeout_secs: u64,
-    /// Split after this many search nodes (0 = disabled). A deterministic
-    /// alternative to `split_timeout_secs`, used by tests.
+    /// Split after this many nodes (0 = never). Unlike `split_timeout_secs`, this gives the
+    /// same result every time. Ignored by the parallel search.
     pub split_after_nodes: u64,
-    /// Maximum crossings to evaluate when choosing where to branch (0 = no limit).
+    /// How many crossings to consider when choosing where to branch (0 = all).
     pub crossing_scan_limit: usize,
-    /// Set from another thread to stop the search at the next node. The result is
-    /// then reported as not exhausted.
+    /// Set this from another thread to stop the search at the next node. The result is then
+    /// not exhausted.
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -68,7 +69,7 @@ impl Default for SearchConfig {
     }
 }
 
-/// Resolve a (row, col) cell to its first constrained, non-check-only slot.
+/// Find a (row, col) cell in a slot that the search must fill, if there is one.
 pub fn resolve_cell(grid: &Grid, row: usize, col: usize) -> Option<SlotPos> {
     let mut fills = grid.slots.iter().enumerate().filter(|(_, s)| s.is_fill());
     fills.find_map(|(slot_id, slot)| {
@@ -77,13 +78,9 @@ pub fn resolve_cell(grid: &Grid, row: usize, col: usize) -> Option<SlotPos> {
     })
 }
 
-/// Validate a fill: build assignments from singleton domains, check for
-/// duplicate words and shared substrings. Returns `Some(assignments)` if
-/// valid, `None` if a duplicate word or shared substring violation is found.
-///
-/// Check-only slots are included when forced: a tendril narrowed to a single
-/// candidate is validated (and rendered) like any assigned word, while an
-/// ambiguous one is skipped. See `Slot::check_only`.
+/// The word of each slot in a complete fill, or `None` if two entries repeat a word or
+/// share a substring that is too long. Slots that still fit several words are left out:
+/// see `Slot::check_only`.
 fn validate_fill<'a>(problem: &'a Problem, state: &SolverState) -> Option<Vec<Option<&'a str>>> {
     let Problem { grid, lists, .. } = problem;
     let mut assignments: Vec<Option<&str>> = vec![None; grid.slots.len()];
@@ -107,9 +104,9 @@ fn validate_fill<'a>(problem: &'a Problem, state: &SolverState) -> Option<Vec<Op
             return None;
         }
 
-        // A shared substring longer than k contains a shared k-letter one, so only
-        // length k needs checking. Dedupe within the word first: the rule is between
-        // entries, and TWENTYTWENTY must not collide with itself.
+        // A longer shared substring contains one of length k, so only that length needs
+        // checking. Collect each word's substrings first, because a word may repeat its
+        // own, as in TWENTYTWENTY.
         let k = problem.config.disallow_shared_substring;
         if k > 0 && word_text.len() >= k {
             let starts = 0..=word_text.len() - k;
@@ -120,9 +117,6 @@ fn validate_fill<'a>(problem: &'a Problem, state: &SolverState) -> Option<Vec<Op
         }
     }
 
-    // With arc consistency established at the root and maintained after every
-    // domain change, crossing letters must agree at a leaf. Verify in debug
-    // builds; a failure here means a propagation bug upstream.
     debug_assert!(
         grid.crossings.iter().all(|c| {
             match (assignments[c.a.slot_id], assignments[c.b.slot_id]) {
@@ -141,7 +135,7 @@ fn validate_fill<'a>(problem: &'a Problem, state: &SolverState) -> Option<Vec<Op
 pub struct Solution {
     /// The filled grid, one line per row.
     pub grid_text: String,
-    /// The entries in slot order.
+    /// The entries, in slot order.
     pub words: Vec<String>,
 }
 
@@ -156,7 +150,7 @@ fn format_solution(grid: &Grid, assignments: &[Option<&str>]) -> Solution {
     }
 }
 
-/// Check whether all constrained non-check-only slots have a single candidate.
+/// Whether every slot that the search must fill is down to one word.
 fn all_slots_assigned(state: &SolverState, grid: &Grid) -> bool {
     grid.slots
         .iter()
@@ -171,13 +165,13 @@ pub struct PreparedSearch<'a> {
     pub(crate) state: SolverState,
 }
 
-/// Outcome of `prepare_search`.
+/// What [`prepare_search`] found.
 pub enum PrepareOutcome<'a> {
-    /// Normal case: search tree has a real choice point to split on.
+    /// There is a cell to branch on.
     Ready(PreparedSearch<'a>),
-    /// The grid was solved trivially (all slots had exactly 1 candidate after propagation).
+    /// Propagation alone gave the only solution.
     TrivialSolution(Solution),
-    /// No solutions exist (contradiction during initial propagation).
+    /// Propagation alone showed that there are none.
     NoSolutions,
 }
 
@@ -185,15 +179,14 @@ pub enum PrepareOutcome<'a> {
 #[derive(Default)]
 pub struct PartitionResult {
     pub stats: SolverStats,
-    /// Whether this partition's own search ran to completion. Note that
-    /// `exhausted: true` with non-empty `sub_partitions` means work remains:
-    /// the split shed the rest of the tree into those sub-partitions.
+    /// Whether the search finished instead of being stopped. If it split, the work in
+    /// `sub_partitions` still remains.
     pub exhausted: bool,
-    /// Sub-partitions created by mid-search splitting (empty if no split occurred).
+    /// The work handed off by splitting.
     pub sub_partitions: Vec<PartitionSpec>,
 }
 
-/// Prepare a search up to its first real choice point.
+/// Set up a search and propagate, stopping before the first branch.
 pub fn prepare_search<'a>(
     grid: &'a Grid,
     dict: &'a Dictionary,
@@ -211,11 +204,8 @@ pub fn prepare_search<'a>(
     }
 }
 
-/// Find every fill of a grid.
-///
-/// Self-contained: builds the constraint graph, propagates and searches. If
-/// `config` sets a split limit, a search that exceeds it returns the rest of its
-/// work as sub-partitions.
+/// Find every fill of a grid. If the search splits, the rest of its work is returned as
+/// sub-partitions.
 pub fn solve_grid(
     grid: &Grid,
     dict: &Dictionary,
@@ -240,7 +230,7 @@ pub fn solve_grid_streaming(
         };
     };
     state.stats.start();
-    // Nothing above this point is ever undone, so slots may drop words for good.
+    // The search never undoes the propagation so far, so words lost by now are gone for good.
     problem.lists.compact(&mut state);
 
     let mut search = Search {
@@ -264,13 +254,14 @@ struct SearchFrame {
     cell: SlotPos,
     /// Letters not yet tried.
     remaining: u32,
-    /// The letter whose subtree is being explored.
+    /// The letter being explored, if any.
     chosen: Option<u8>,
-    /// Whether that letter has a trail level to undo.
+    /// Whether that letter has a decision level to undo.
     has_level: bool,
 }
 
 impl SearchFrame {
+    /// Take the first untried letter.
     fn next_letter(&mut self) -> Option<u8> {
         let letter = letters(self.remaining).next()?;
         self.remaining &= self.remaining - 1;
@@ -338,8 +329,8 @@ impl Search<'_> {
                 self.state.pop_level();
             }
             while let Some(letter) = frame.next_letter() {
-                // After a cell's last letter the search leaves the cell, and undoes the
-                // level above. So that letter needs no level of its own.
+                // A cell's last letter needs no level of its own: once it is done, the search
+                // leaves the cell and undoes the level above.
                 let has_level = frame.remaining != 0;
                 if has_level {
                     self.state.push_level();
@@ -362,7 +353,7 @@ impl Search<'_> {
         false
     }
 
-    /// Report the fill at a leaf, where every slot has one candidate, if it is valid.
+    /// Report the current fill, which is complete, if it is valid.
     fn report_solution(&mut self) {
         match validate_fill(self.problem, &self.state) {
             Some(words) => {
@@ -405,7 +396,6 @@ mod tests {
 
     use crate::test_utils::test_dict;
 
-    /// Reject entries sharing `length` letters.
     fn no_shared(length: usize) -> SearchConfig {
         SearchConfig {
             disallow_shared_substring: length,
@@ -422,7 +412,6 @@ mod tests {
 
         let (solutions, result) = solve_grid(&grid, &dict, &config);
         assert!(result.exhausted, "Should exhaust the search space");
-        // Every solution should have no duplicate words
         for solution in &solutions {
             let words = &solution.words;
             let unique: HashSet<&str> = words.iter().map(|s| s.as_str()).collect();
@@ -480,10 +469,8 @@ mod tests {
 
     #[test]
     fn test_singleton_root_domains_are_propagated() {
-        // Regression: a slot whose domain is a singleton from initialization
-        // alone (a length list holding one word) must still constrain its
-        // crossings. ABC and XXXX disagree at the shared corner cell, so this
-        // grid has no valid fill; the bug reported one invalid "solution".
+        // Each slot has only one word of its length, so nothing narrows them. Still, ABC and
+        // XXXX disagree where they cross.
         let dict = Dictionary::parse("ABC;50\nXXXX;50\n").unwrap();
         let grid = Grid::parse("4 3\n...\n.##\n.##\n.##\n").unwrap();
         let (solutions, result) = solve_grid(&grid, &dict, &SearchConfig::default());
@@ -497,9 +484,6 @@ mod tests {
 
     #[test]
     fn test_word_repeating_its_own_substring_is_not_rejected() {
-        // Regression: TWENTYTWENTY contains its own 6-gram twice; the shared-
-        // substring rule constrains distinct entries, not a word against
-        // itself, so a single-slot grid must still fill.
         let dict = Dictionary::parse("TWENTYTWENTY;50\n").unwrap();
         let grid = Grid::parse("1 12\n............\n").unwrap();
         let (solutions, result) = solve_grid(&grid, &dict, &no_shared(6));
@@ -509,8 +493,6 @@ mod tests {
 
     #[test]
     fn test_shared_substring_between_entries_rejected() {
-        // Two distinct entries sharing a 6-gram (ABCDEF) must be rejected
-        // when the rule is on, and accepted when it is off.
         let dict = Dictionary::parse("ABCDEFG;50\nABCDEFH;50\n").unwrap();
         let grid = Grid::parse("2 7\n.......\n.......\n").unwrap();
         let (solutions, result) = solve_grid(&grid, &dict, &no_shared(6));

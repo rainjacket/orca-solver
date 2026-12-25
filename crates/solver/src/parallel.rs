@@ -1,5 +1,5 @@
-//! Shared-queue parallel search: generates partitions, then a fixed set of threads
-//! works through them, with mid-search splitting for load balancing.
+//! Parallel search: threads work through a shared queue of partitions, splitting those that
+//! take long.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,25 +14,22 @@ use crate::stats::SolverStats;
 
 /// How a parallel search went.
 pub struct ParallelResult {
-    /// Merged stats from all threads.
+    /// The combined counters of all partitions.
     pub stats: SolverStats,
-    /// Whether search was exhaustive or stopped early.
+    /// Whether the search finished instead of being stopped.
     pub exhausted: bool,
 }
 
-/// Shared progress state for multi-threaded search, readable by a display thread.
+/// The progress of a parallel search, for another thread to watch.
 pub struct ParallelProgress {
-    /// Per-thread description of the current partition (indexed by thread).
+    /// The seeds of each thread's current partition, or empty when it has none.
     pub thread_descriptions: Vec<Mutex<String>>,
-    /// Number of partitions completed so far.
     pub completed_partitions: AtomicU64,
-    /// Total partitions (increases when splits create sub-partitions).
+    /// Grows when a partition splits.
     pub total_partitions: AtomicU64,
-    /// Cumulative nodes across all completed partitions.
+    /// Nodes visited in completed partitions.
     pub total_nodes: AtomicU64,
-    /// Cumulative solutions found.
     pub total_solutions: AtomicU64,
-    /// Whether the search is still running.
     pub running: AtomicBool,
 }
 
@@ -94,12 +91,14 @@ impl WorkQueue {
         }
     }
 
+    /// Queue the partitions that a split handed off.
     fn add(&self, specs: Vec<PartitionSpec>) {
         self.lock().waiting.extend(specs);
         self.changed.notify_all();
     }
 }
 
+/// Counts a partition as active until dropped, even if its thread panics.
 struct ActiveGuard<'a>(&'a WorkQueue);
 
 impl Drop for ActiveGuard<'_> {
@@ -107,8 +106,8 @@ impl Drop for ActiveGuard<'_> {
         let mut state = self.0.lock();
         state.active -= 1;
         if std::thread::panicking() {
-            // The panic will reach the caller once the other threads stop, so
-            // don't let them start anything new.
+            // The panic reaches the caller only once the other threads stop, so don't let
+            // them start anything new.
             state.waiting.clear();
         }
         drop(state);
@@ -125,9 +124,7 @@ impl Drop for FinishGuard<'_> {
     }
 }
 
-/// Run parallel search with partition splitting.
-///
-/// Generates partitions, then searches them on `num_threads` threads.
+/// Find every fill of a grid, using `num_threads` threads.
 pub fn solve_parallel(
     grid: &Grid,
     dict: &Dictionary,
@@ -156,8 +153,8 @@ pub fn solve_parallel_streaming(
     let mut stats = SolverStats::default();
     stats.start();
 
-    // For local parallel, cap at ~16x threads: enough for good load balancing
-    // without excessive partition generation overhead.
+    // Enough partitions to keep the threads evenly busy, but not so many that generating
+    // them takes long.
     let specs = generate_partitions(grid, dict, config, num_threads * 16);
     if let Some(p) = progress {
         p.total_partitions
@@ -166,8 +163,8 @@ pub fn solve_parallel_streaming(
 
     let queue = WorkQueue::new(specs);
     let found = AtomicU64::new(0);
-    // Set when any part of the space is left unexplored: a partition stopped early
-    // or was never started, or a solution beyond the cap was discarded.
+    // Set when a partition is stopped or never started, or a solution past the cap is
+    // discarded.
     let incomplete = AtomicBool::new(false);
     let merged_stats = Mutex::new(SolverStats::default());
     let config = SearchConfig {
@@ -244,9 +241,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    /// 3x3 fixture with known solutions: TIN/ACE/PET (columns TAP/ICE/NET)
-    /// and its transpose. All six words are distinct, so both fills pass the
-    /// duplicate check.
+    /// Has two solutions: TIN/ACE/PET and its transpose, TAP/ICE/NET.
     fn fixture() -> (Grid, Dictionary) {
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = Dictionary::parse("TIN;50\nACE;50\nPET;50\nTAP;50\nICE;50\nNET;50\n").unwrap();
@@ -277,8 +272,6 @@ mod tests {
     #[test]
     fn test_parallel_solution_cap_is_exact_and_not_exhausted() {
         let (grid, dict) = fixture();
-        // The fixture has at least two solutions; capping at one must return
-        // exactly one and must not claim the space was exhausted.
         let config = SearchConfig {
             max_solutions: 1,
             ..quiet_config()

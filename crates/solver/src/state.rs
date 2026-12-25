@@ -1,4 +1,4 @@
-//! Solver state: per-slot candidate domains with trail-based backtracking.
+//! The changing state of a search: each slot's domain, and what is needed to undo changes.
 
 use orca_core::bitset::{bits, BitSet, ALL_LETTERS};
 use orca_core::dict::WordList;
@@ -9,21 +9,20 @@ use crate::stats::SolverStats;
 
 pub(crate) use orca_core::grid::MAX_SLOT_LEN;
 
-/// Domain for a single slot: the letters each position may have, and the words that fit.
+/// One slot's domain: the letters allowed at each position, and the words that fit.
 ///
-/// Limiting a position only narrows its mask. The words it rules out are dropped later,
+/// Limiting a position only narrows its mask. The words this rules out are dropped later,
 /// by `apply_limits`.
 #[derive(Debug, Clone)]
 pub struct SlotDomain {
     values: CandidateSet,
-    /// The letters allowed at each position. May include letters no candidate has, but
-    /// never omits one that a candidate has. Inline storage avoids an extra allocation
-    /// per saved domain.
+    /// The letters allowed at each position. May include letters no candidate has. Stored
+    /// inline so that saving a domain needs no allocation.
     pub(crate) letter_masks: [u32; MAX_SLOT_LEN],
     /// Positions whose mask has not been applied to the candidates yet.
     waiting: u32,
-    /// Estimated number of candidates once the waiting masks are applied. Equal to
-    /// `count()` when none are.
+    /// An estimate of how many candidates will be left once the waiting masks are applied.
+    /// Exact when none are waiting.
     expected_count: f32,
 }
 
@@ -37,20 +36,25 @@ impl SlotDomain {
             waiting: 0,
         }
     }
+
+    /// The words that fit. No limits may be waiting.
     pub fn candidates(&self) -> &CandidateSet {
         debug_assert_eq!(self.waiting, 0, "limits not applied yet");
         &self.values
     }
+
     pub fn count(&self) -> u32 {
         self.candidates().count()
     }
-    /// Remove words without going through the letter masks.
+
+    /// Keep only the words in `other`, without going through the letter masks.
     #[cfg(test)]
     pub(crate) fn intersect(&mut self, other: &BitSet) {
         self.values.intersect(other);
         self.forget_limits();
     }
-    /// Allow only some letters at a position from now on.
+
+    /// Limit a position to the `allowed` letters.
     fn limit_letters(&mut self, list: &WordList, pos: usize, allowed: u32) {
         let before = self.letter_masks[pos];
         let after = before & allowed;
@@ -59,7 +63,8 @@ impl SlotDomain {
         self.expected_count *=
             list.letter_weight(pos, after) as f32 / list.letter_weight(pos, before) as f32;
     }
-    /// Drop the words ruled out by the waiting limits. Returns how many there were.
+
+    /// Drop the words ruled out by the waiting limits. Returns how many were dropped.
     pub(crate) fn apply_limits(&mut self, list: &WordList) -> u32 {
         let before = self.values.count();
         for pos in bits(self.waiting.into()) {
@@ -68,12 +73,14 @@ impl SlotDomain {
         self.forget_limits();
         before - self.count()
     }
-    /// Mark the candidates as up to date with the masks.
+
+    /// Treat the candidates as up to date with the masks.
     fn forget_limits(&mut self) {
         self.waiting = 0;
         self.expected_count = self.values.count() as f32;
     }
-    /// Switch to the ids of `list`, which holds exactly this domain's words.
+
+    /// Switch to the word ids of `list`, which must hold exactly this domain's words.
     pub(crate) fn renumber(&mut self, list: &WordList) {
         debug_assert_eq!(self.count() as usize, list.words.len());
         self.values = CandidateSet::new(list.all.clone());
@@ -88,22 +95,22 @@ struct SavedDomain {
     letter_masks: [u32; MAX_SLOT_LEN],
 }
 
-/// Saved domains across all decision levels, most recent last.
+/// The saved domains of all decision levels, most recent last.
 #[derive(Clone, Default)]
 pub(crate) struct Trail {
     saved: Vec<SavedDomain>,
-    /// Start index in `saved` for each decision level.
+    /// Where each decision level starts in `saved`.
     levels: Vec<usize>,
-    /// Candidate blocks belonging to `saved`.
+    /// The candidates of `saved`.
     blocks: BlockStack,
 }
 
-/// The domains of every slot, storing only nonempty candidate blocks. Partition
-/// generation keeps thousands of these queued at once.
+/// A compact copy of every slot's domain. Partition generation keeps thousands of these
+/// at once.
 pub(crate) struct PackedDomains {
     blocks: BlockStack,
     candidates: Box<[Snapshot]>,
-    /// Letter masks of all slots end to end, without the unused tail positions.
+    /// The masks of all slots end to end, without the positions past each slot's end.
     letter_masks: Box<[u32]>,
 }
 
@@ -138,18 +145,15 @@ impl PackedDomains {
     }
 }
 
-/// The complete state of the solver during search.
+/// Everything that changes during a search.
 #[derive(Clone)]
 pub struct SolverState {
-    /// Per-slot candidate domains.
     pub domains: Vec<SlotDomain>,
-    /// Saved domains to restore on backtrack.
     pub(crate) trail: Trail,
-    /// Performance counters.
     pub stats: SolverStats,
-    /// Slots to propagate from, as a bitset. Empty between propagation calls.
+    /// The slots waiting to be propagated from, as a bitset. Propagation empties it.
     queue: Vec<u64>,
-    /// Positive witnesses are revalidated against the current domain, not trailed.
+    /// One per link, or empty before the first propagation.
     pub(crate) prop_witnesses: Vec<crate::witnesses::Witnesses>,
 }
 
@@ -164,9 +168,8 @@ impl SolverState {
         }
     }
 
-    /// Allow only some letters in a cell of a slot, whose words come from `list`.
-    /// Takes effect at the next propagation. Does nothing if the slot is already
-    /// known to have no other letters there.
+    /// Limit a cell to the `allowed` letters, in a slot whose words come from `list`. Takes
+    /// effect at the next propagation. Does nothing if the slot already allows no others.
     #[inline]
     pub(crate) fn limit_letters(&mut self, list: &WordList, cell: SlotPos, allowed: u32) {
         let SlotPos { slot_id, pos } = cell;
@@ -178,7 +181,7 @@ impl SolverState {
         self.enqueue(slot_id);
     }
 
-    /// Propagate from a slot at the next propagation.
+    /// Have the next propagation start from this slot, among others.
     pub(crate) fn enqueue(&mut self, slot_id: usize) {
         self.queue[slot_id / 64] |= 1 << (slot_id % 64);
     }
@@ -197,8 +200,8 @@ impl SolverState {
         self.queue.fill(0);
     }
 
-    /// Save the current domain of a slot (for later restoration on backtrack).
-    /// Call this BEFORE modifying the domain during propagation.
+    /// Save a slot's domain, unless this level already has. Must be called before every
+    /// change to a domain that `pop_level` should undo.
     pub fn save_domain(&mut self, slot_id: usize) {
         let trail = &mut self.trail;
         let Some(&level_start) = trail.levels.last() else {
@@ -218,12 +221,12 @@ impl SolverState {
         });
     }
 
-    /// Push a new decision level onto the trail.
+    /// Start a decision level, which `pop_level` can undo.
     pub fn push_level(&mut self) {
         self.trail.levels.push(self.trail.saved.len());
     }
 
-    /// Undo the most recent decision level: restore saved domains.
+    /// Undo the most recent decision level.
     pub fn pop_level(&mut self) {
         let trail = &mut self.trail;
         let Some(level_start) = trail.levels.pop() else {
@@ -249,6 +252,7 @@ mod tests {
     use super::*;
     use crate::test_utils::test_dict;
     use crate::word_lists::WordLists;
+
     fn trim(domain: &mut SlotDomain, count: usize) {
         let mut filter = domain.candidates().bits().clone();
         let ids: Vec<_> = filter.iter_ones().skip(count).collect();
@@ -257,6 +261,7 @@ mod tests {
         }
         domain.intersect(&filter);
     }
+
     use orca_core::grid::Grid;
 
     #[test]
@@ -269,7 +274,6 @@ mod tests {
         let original_count = state.domains[0].count();
         assert!(original_count > 0);
 
-        // Push level, modify domain, pop level — should restore
         state.push_level();
         state.save_domain(0);
         trim(&mut state.domains[0], 1);
@@ -289,15 +293,12 @@ mod tests {
 
         state.push_level();
         state.save_domain(0);
-        // Modify domain
         trim(&mut state.domains[0], 5);
-        // Save again — should NOT overwrite the first save
+        // This must not replace the first save.
         state.save_domain(0);
-        // Modify again
         trim(&mut state.domains[0], 1);
 
         state.pop_level();
-        // Should restore to original, not to 5
         assert_eq!(state.domains[0].count(), original_count);
     }
 
@@ -311,22 +312,18 @@ mod tests {
         let count_0 = state.domains[0].count();
         let count_1 = state.domains[1].count();
 
-        // Level 1: modify slot 0
         state.push_level();
         state.save_domain(0);
         trim(&mut state.domains[0], 5);
 
-        // Level 2: modify slot 1
         state.push_level();
         state.save_domain(1);
         trim(&mut state.domains[1], 3);
 
-        // Pop level 2: slot 1 restored, slot 0 still modified
         state.pop_level();
         assert_eq!(state.domains[0].count(), 5);
         assert_eq!(state.domains[1].count(), count_1);
 
-        // Pop level 1: slot 0 restored
         state.pop_level();
         assert_eq!(state.domains[0].count(), count_0);
     }
@@ -361,6 +358,7 @@ mod tests {
         assert_eq!(state.domains[0].candidates().bits(), &list.all);
         assert_eq!(state.domains[0].letter_masks, [ALL_LETTERS; MAX_SLOT_LEN]);
     }
+
     #[test]
     fn nested_sibling_wipeout_restores_candidate_iteration() {
         let root = BitSet::new_all_set(4097);

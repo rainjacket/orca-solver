@@ -1,10 +1,9 @@
 //! The word list each slot's candidates are drawn from.
 //!
-//! Search starts with every slot sharing the dictionary's list for its length.
-//! A seeded grid leaves many slots with a small fraction of that list, yet every
-//! filter still walks the full width. `compact` gives such slots their own list
-//! holding only the surviving words. Candidates never grow back past the point
-//! where it is called, so the search visits the same nodes either way.
+//! Slots start out sharing the dictionary's list for their length. In a partly filled
+//! grid, many slots can only use a small fraction of it, yet every filter goes through
+//! the full list. `compact` gives such slots a list of only the words they can still use.
+//! This affects only speed, not which nodes the search visits.
 
 use std::borrow::Cow;
 
@@ -13,15 +12,15 @@ use orca_core::grid::Grid;
 
 use crate::state::{SlotDomain, SolverState};
 
-/// Compact a slot once at most 1/3 of its list survives. On partitions of an empty
-/// 15x15 grid, 2 to 4 are equally fast (about 30% faster than never compacting);
-/// lower values cost memory and setup time, higher ones leave speed unused.
+/// Compact a slot if at most one in this many of its words are left. Lower values cost
+/// memory and setup time, and higher ones leave speed unused.
 const MIN_SHRINK: usize = 3;
 
+/// The word list of each slot: the dictionary's, or one of its own.
 pub(crate) struct WordLists<'d>(Vec<Cow<'d, WordList>>);
 
 impl<'d> WordLists<'d> {
-    /// Every slot uses the dictionary's list for its length, if there is one.
+    /// Give every slot the dictionary's list for its length, or an empty one.
     pub(crate) fn new(grid: &Grid, dict: &'d Dictionary) -> Self {
         let list = |len| match dict.word_list(len) {
             Some(list) => Cow::Borrowed(list),
@@ -41,9 +40,8 @@ impl<'d> WordLists<'d> {
         self.0.iter().map(full).collect()
     }
 
-    /// Give each slot that has lost most of its list a list of its own.
-    ///
-    /// This changes word ids, so it must run before the search saves any domain.
+    /// Give each slot that has lost most of its words a list of its own. This changes word
+    /// ids, so it must run before the search saves any domain.
     pub(crate) fn compact(&mut self, state: &mut SolverState) {
         debug_assert!(state.trail.is_empty(), "saved domains use the old ids");
         for (list, domain) in self.0.iter_mut().zip(&mut state.domains) {
@@ -54,7 +52,7 @@ impl<'d> WordLists<'d> {
             domain.renumber(&new);
             *list = Cow::Owned(new);
         }
-        // Witnesses are blocks of the old lists.
+        // They refer to blocks of the old lists.
         state.prop_witnesses.clear();
     }
 }

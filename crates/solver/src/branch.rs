@@ -14,21 +14,22 @@ pub(crate) struct BranchPoint {
     pub(crate) letters: u32,
 }
 
-/// Choose a cell to branch on: the best crossing, or if no crossing is open, any
-/// open cell. Returns `None` once every slot is filled.
+/// Choose a cell to branch on: the best crossing, or any open cell if no crossing is
+/// open. Returns `None` once every slot is filled.
 pub(crate) fn select_branch(problem: &Problem, state: &SolverState) -> Option<BranchPoint> {
     find_best_crossing(problem, state).or_else(|| find_any_open_cell(problem, state))
 }
 
-/// Look at up to `crossing_scan_limit` open crossings (0 = all) and pick the one with the
-/// least estimated work: the sum over its letters of the words each slot has with that
-/// letter, multiplied. Ties go to fewer letters.
+/// Find the open crossing with the least estimated work, among the first
+/// `crossing_scan_limit` (0 = all). A letter's work is the number of words each slot has
+/// with it, multiplied, and a crossing's is the sum over its letters. Ties go to fewer
+/// letters.
 fn find_best_crossing(problem: &Problem, state: &SolverState) -> Option<BranchPoint> {
     let scan_limit = match problem.config.crossing_scan_limit {
         0 => usize::MAX,
         limit => limit,
     };
-    // After propagation both slots support exactly the letters they share.
+    // After propagation, both slots have words with exactly the letters they share.
     let open = problem.graph.crossings.iter().filter_map(|crossing| {
         let [a, b] = [crossing.a, crossing.b].map(|c| state.domains[c.slot_id].letter_masks[c.pos]);
         let shared = a & b;
@@ -72,16 +73,16 @@ fn find_best_crossing(problem: &Problem, state: &SolverState) -> Option<BranchPo
     best
 }
 
-/// Pick an open cell in the undecided slot with the fewest candidates. Only needed
-/// when every crossing is decided, typically once per solution.
+/// Pick an open cell in the undecided slot with the fewest candidates. Only needed once
+/// every crossing is decided.
 fn find_any_open_cell(problem: &Problem, state: &SolverState) -> Option<BranchPoint> {
     let slots = problem.grid.slots.iter().enumerate();
     let (slot_id, slot) = slots
         .filter(|(i, slot)| slot.is_fill() && state.domains[*i].count() > 1)
         .min_by_key(|(i, _)| state.domains[*i].count())?;
 
-    // Candidates are distinct words, so they differ somewhere. That need not be the
-    // first position: always branching there could make no progress.
+    // Candidates are distinct words, so they differ somewhere, but not always at the
+    // first position.
     let list = problem.lists.get(slot_id);
     let open_cell = (0..slot.len).find_map(|pos| {
         let letters = letters_at(&state.domains[slot_id], list, pos);

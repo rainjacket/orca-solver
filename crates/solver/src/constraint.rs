@@ -7,7 +7,7 @@ use orca_core::grid::{Crossing, Grid, SlotPos};
 /// A crossing as seen from one of its slots.
 #[derive(Debug, Clone, Copy)]
 pub struct Link {
-    /// Unique among all links, counting from 0. Indexes per-link caches.
+    /// Unique among all links, counting from 0.
     pub id: usize,
     /// The crossing's position in the slot that owns this link.
     pub pos: usize,
@@ -15,19 +15,19 @@ pub struct Link {
     pub neighbor: SlotPos,
 }
 
-/// The crossings between slots, as a list to branch on and as per-slot adjacency lists.
+/// The crossings of a grid, as a list to branch on and as a list per slot.
 #[derive(Debug, Clone)]
 pub struct ConstraintGraph {
     /// Crossings of two slots that both need a word, in the order to consider them.
     pub crossings: Vec<Crossing>,
-    /// `links[slot_id]`: the crossings of each slot.
+    /// `links[slot_id]`: the crossings of that slot, including those with slots that
+    /// need no word.
     pub links: Vec<Vec<Link>>,
-    /// How many links there are across all slots.
+    /// How many links all slots have together.
     pub num_links: usize,
 }
 
 impl ConstraintGraph {
-    /// Build a constraint graph from a parsed grid.
     pub fn from_grid(grid: &Grid) -> Self {
         let mut links = vec![Vec::new(); grid.slots.len()];
         let directed = grid.crossings.iter().flat_map(|c| [(c.a, c.b), (c.b, c.a)]);
@@ -70,9 +70,8 @@ mod tests {
         let cg = ConstraintGraph::from_grid(&grid);
 
         assert_eq!(cg.links.len(), 6); // 3 across + 3 down
-        assert_eq!(cg.crossings.len(), 9); // 9 crossing cells
+        assert_eq!(cg.crossings.len(), 9);
 
-        // Each slot crosses 3 others (3 across × 3 down)
         for slot_id in 0..6 {
             assert_eq!(cg.links[slot_id].len(), 3);
         }
