@@ -52,9 +52,9 @@ struct FillArgs {
     #[arg(long, default_value = "6")]
     disallow_shared_substring: usize,
 
-    /// Symmetry breaking: "r1,c1,r2,c2" enforces letter(r1,c1) <= letter(r2,c2)
-    /// during propagation. Picks two cells that are symmetric mirrors;
-    /// halves the search space by pruning transpose-equivalent fills.
+    /// Find only one of each pair of mirrored fills, which halves the search. Give two
+    /// cells that mirror each other across the main diagonal, as "r1,c1,r2,c2" (counting
+    /// from 0). The grid must be symmetric across that diagonal.
     #[arg(long)]
     symmetry_break: Option<String>,
 
