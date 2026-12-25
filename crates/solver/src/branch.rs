@@ -1,9 +1,9 @@
 //! Choosing the cell to branch on.
 
-use orca_core::grid::SlotPos;
+use orca_core::{bitset::letters, grid::SlotPos};
 
 use crate::problem::Problem;
-use crate::propagate::{compute_letter_counts_at, compute_possible_letters_at};
+use crate::propagate::{letter_counts_at, letters_at};
 use crate::state::SolverState;
 
 /// A cell selected for branching.
@@ -53,14 +53,14 @@ fn find_best_crossing(problem: &Problem, state: &SolverState) -> Option<BranchPo
             continue;
         }
 
-        let counts_a = compute_letter_counts_at(domain_a, lists.get(a.slot_id), a.pos);
-        let counts_b = compute_letter_counts_at(domain_b, lists.get(b.slot_id), b.pos);
+        let counts_a = letter_counts_at(domain_a, lists.get(a.slot_id), a.pos, shared_letters);
+        let counts_b = letter_counts_at(domain_b, lists.get(b.slot_id), b.pos, shared_letters);
 
         // For each viable letter, the product of the counts estimates the size of its
         // subtree. The sum estimates the total work of branching here.
         let mut viable_mask = 0u32;
         let mut work_sum = 0u64;
-        for letter in 0..26usize {
+        for letter in letters(shared_letters) {
             if counts_a[letter] > 0 && counts_b[letter] > 0 {
                 viable_mask |= 1u32 << letter;
                 work_sum += counts_a[letter] as u64 * counts_b[letter] as u64;
@@ -105,7 +105,7 @@ fn find_any_open_cell(problem: &Problem, state: &SolverState) -> Option<BranchPo
     // first position: always branching there could make no progress.
     let list = problem.lists.get(slot_id);
     let open_cell = (0..slot.len).find_map(|pos| {
-        let viable_mask = compute_possible_letters_at(&state.domains[slot_id], list, pos);
+        let viable_mask = letters_at(&state.domains[slot_id], list, pos);
         let cell = SlotPos { slot_id, pos };
         (viable_mask.count_ones() > 1).then_some(BranchPoint {
             cell,

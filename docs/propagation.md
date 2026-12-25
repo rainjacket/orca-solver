@@ -28,20 +28,18 @@ cannot change the result, since every order reaches the same fixpoint.
 For each dequeued slot, apply its waiting limits, then discover the viable letters
 at its crossing positions and limit the crossing slots to them:
 
-- **At most 2 candidates per block of the slot's list:** iterate the remaining word IDs once, accumulating
-  letter masks for all crossing positions. The iterator visits indexed nonempty
-  64-bit blocks, then enumerates their set bits. This path
-  refreshes the stored masks but does not update witnesses.
+- **Few words:** iterate the remaining word IDs once, accumulating letter masks for
+  all crossing positions. This path refreshes the stored masks but does not update
+  witnesses.
 - **More than that:** check only letters in the position's mask. For each
   letter, first check the block where a supporting word was last found.
-  If it has none now, scan the domain AND the position/letter index until finding a
-  supporting word, or exhaust the intersection and remove that letter from the result.
+  If it has none now, search the domain's nonempty blocks for a supporting word, or
+  exhaust them and remove that letter from the result.
 
 The result is exact on either path. Moving across the cutoff is safe: masks stay
 valid and every reused witness is checked, including after small-domain work.
-The separate standalone letter-discovery and exact SoCDP letter-count functions
-use **4 candidates per block**. Witnesses establish existence, not counts;
-they do not replace the exact counts needed by the branching heuristic.
+Witnesses establish existence, not counts; they do not replace the exact counts
+needed by the branching heuristic.
 
 ## Letter-group filter tables
 
@@ -74,17 +72,19 @@ index. Every mutation maintains all three; a snapshot restores them together.
 `SlotDomain` adds the snapshot-backed letter bounds. Propagation handles snapshot
 timing and scheduling, without choosing intersection kernels or updating indexes.
 
-| Operation | Choice |
-|---|---|
-| Discover crossing letters | At most 2 words per block: iterate candidates through the nonempty-block index. Otherwise: witnesses and bitset support searches. |
-| Apply limits | Below 25% nonempty blocks: indexed intersection. At or above 25%: dense intersection. |
+Both choices are made in `CandidateSet`:
 
-The 25% switch applies **only to filter application**. Small-domain iteration
-always skips empty blocks. Replacement-witness searches and exact heuristic
-counts retain their existing dense-bitset implementations. Both filtering paths
-fuse source unions, AND, and bit counting. Dense filtering refreshes the
-index after a change; indexed filtering maintains it during traversal. Plain
-bitset intersection shares this kernel.
+| Question | If so | Otherwise |
+|---|---|---|
+| **Few words?** At most 1 per block of the slot's list, on average | Read the words | Combine bitsets |
+| **Few blocks?** Fewer than half are nonempty | Combine bitsets only at the nonempty blocks | Combine them at every block, which vectorizes |
+
+"Few words" decides how to discover letters and count words per letter. "Few blocks"
+decides how to filter and count. Searching for a supporting word always visits only
+nonempty blocks: it can stop at any block, so it would not vectorize anyway.
+
+Filtering fuses source unions, AND, and bit counting either way, and keeps the
+nonempty-block index exact.
 
 Negative letter bounds are facts about a domain state and must be restored.
 Witnesses are hints checked before reuse and need not be trailed. Saved-level

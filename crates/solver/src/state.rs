@@ -45,7 +45,10 @@ impl SlotDomain {
         debug_assert_eq!(self.waiting, 0, "limits not applied yet");
         self.values.count()
     }
-    /// Enumerate only nonempty blocks, independent of the filtering threshold.
+    pub(crate) fn values(&self) -> &CandidateSet {
+        debug_assert_eq!(self.waiting, 0, "limits not applied yet");
+        &self.values
+    }
     pub fn iter_candidates(&self) -> impl Iterator<Item = usize> + '_ {
         self.values.iter()
     }
