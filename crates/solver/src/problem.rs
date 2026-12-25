@@ -39,12 +39,11 @@ impl<'a> Problem<'a> {
         consistent.then_some((problem, state))
     }
 
-    /// Limit `cells` to the letters in a mask and follow the consequences. Returns
-    /// false if some slot has no words left.
-    pub(crate) fn restrict(&self, state: &mut SolverState, cells: &[SlotPos], mask: u32) -> bool {
-        for &cell in cells {
-            state.limit_letters(self.lists.get(cell.slot_id), cell, mask);
-        }
+    /// Limit a cell to the letters in a mask and follow the consequences. Returns false
+    /// if some slot has no words left.
+    pub(crate) fn restrict(&self, state: &mut SolverState, cell: SlotPos, mask: u32) -> bool {
+        // Limiting one slot is enough: propagation reaches the one that crosses it.
+        state.limit_letters(self.lists.get(cell.slot_id), cell, mask);
         propagate(state, &self.graph, &self.lists) && self.enforce_symmetry(state)
     }
 

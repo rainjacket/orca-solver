@@ -551,8 +551,7 @@ fn cmd_info(grid_path: PathBuf, dict_path: PathBuf) -> Result<()> {
     for (i, slot) in grid.slots.iter().enumerate() {
         let candidates = dict
             .word_list(slot.len)
-            .map(|b| b.candidates(&slot.pattern).map_or(0, |c| c.count_ones()))
-            .unwrap_or(0);
+            .map_or(0, |list| list.candidates(&slot.pattern).count());
         let flags = if slot.check_only {
             " check_only"
         } else if !slot.constrained {

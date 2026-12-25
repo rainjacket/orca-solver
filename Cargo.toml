@@ -14,7 +14,6 @@ orca-core = { path = "crates/core" }
 orca-solver = { path = "crates/solver" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-criterion = { version = "0.5", features = ["html_reports"] }
 crossterm = "0.28"
 dialoguer = "0.11"
 
@@ -27,9 +26,5 @@ manual_is_multiple_of = "allow"
 collapsible_else_if = "allow"
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
-
-[profile.bench]
 lto = "thin"
 codegen-units = 1

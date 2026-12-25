@@ -31,8 +31,8 @@ at its crossing positions and limit the crossing slots to them:
 - **Few words:** iterate the remaining word IDs once, accumulating letter masks for
   all crossing positions. This path refreshes the stored masks but does not update
   witnesses.
-- **More than that:** check only letters in the position's mask. For each
-  letter, first check the block where a supporting word was last found.
+- **More than that:** check only letters in the position's mask, and skip a
+  position that is down to one letter. For each letter, first check the block where a supporting word was last found.
   If it has none now, search the domain's nonempty blocks for a supporting word, or
   exhaust them and remove that letter from the result.
 
@@ -44,19 +44,18 @@ needed by the branching heuristic.
 ## Letter-group filter tables
 
 Filter construction uses the fixed groups **AEHIOU / BCGMP / DLNRST / FKVWY /
-JXZ / Q**. Each touched group contributes one precomputed bitset; Q reuses its
-existing letter index. Select these sources once, then OR their words and
+JXZ / Q**. Each touched group contributes one precomputed bitset. Select these sources once, then OR their words and
 intersect each domain word immediately, counting removed candidates in the
 same pass. This avoids writing and rereading a temporary filter. Kernels are
-specialized for one through six sources. Zero and singleton masks bypass the tables.
+specialized for one through six sources. Single letters bypass the tables.
 
-The five non-singleton groups have 6, 5, 6, 5 and 3 letters, requiring
-64 + 32 + 64 + 32 + 8 = **200 subset rows**, including empty subsets.
+The groups have 6, 5, 6, 5, 3 and 1 letters, requiring
+64 + 32 + 64 + 32 + 8 + 2 = **202 subset rows**, including empty subsets.
 Each position's flat table is initialized lazily through `OnceLock` and shared
 across word-list clones and concurrent searches through `Arc`. Tables are immutable
 and are not copied into search states or backtracking snapshots.
 
-Payload per initialized position is `200 * ceil(word_count / 64) * 8` bytes,
+Payload per initialized position is `202 * ceil(word_count / 64) * 8` bytes,
 where `word_count` is the number of dictionary words of that slot length.
 The grouping was selected using observed filter masks to reduce the number of
 source bitsets read; it is fixed, with no runtime tuning or policy switch.
@@ -76,7 +75,7 @@ Both choices are made in `CandidateSet`:
 
 | Question | If so | Otherwise |
 |---|---|---|
-| **Few words?** At most 1 per block of the slot's list, on average | Read the words | Combine bitsets |
+| **Few words?** At most 3 per block of the slot's list, on average | Read the words | Combine bitsets |
 | **Few blocks?** Fewer than half are nonempty | Combine bitsets only at the nonempty blocks | Combine them at every block, which vectorizes |
 
 "Few words" decides how to discover letters and count words per letter. "Few blocks"
@@ -107,7 +106,9 @@ and dictionary; new searches initialize it, while state clones copy it.
 `push_level` records a trail boundary; it does not clone all domains. Before a slot
 is first limited at that decision level, `save_domain` saves its nonempty candidate
 blocks, cached count and letter masks. Later limits of that slot at the same level
-do not add another snapshot. Restoring a domain also drops its waiting limits. `pop_level` restores all saved domains. Forced moves share their enclosing decision's trail.
+do not add another snapshot. Restoring a domain also drops its waiting limits. `pop_level` restores all saved domains. Forced moves share their
+enclosing decision's trail. So does a cell's last letter: once it is explored, the
+search leaves the cell and undoes the enclosing decision anyway.
 
 Saved blocks go onto one stack shared by all levels, so a snapshot copies only the
 blocks still in use and does not allocate once the stack has grown. Candidates are

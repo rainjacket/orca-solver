@@ -95,11 +95,10 @@ fn validate_fill<'a>(problem: &'a Problem, state: &SolverState) -> Option<Vec<Op
             continue;
         }
         let domain = &state.domains[slot_idx];
-        if domain.count() != 1 {
+        let Some(word_id) = domain.candidates().single() else {
             continue;
-        }
+        };
 
-        let word_id = domain.candidates().first_one().unwrap();
         let word_text = &lists.get(slot_idx).words[word_id];
         assignments[slot_idx] = Some(word_text.as_str());
 
@@ -265,8 +264,10 @@ struct SearchFrame {
     cell: SlotPos,
     /// Letters not yet tried.
     remaining: u32,
-    /// The letter whose subtree is being explored. Its trail level is still open.
+    /// The letter whose subtree is being explored.
     chosen: Option<u8>,
+    /// Whether that letter has a trail level to undo.
+    has_level: bool,
 }
 
 impl SearchFrame {
@@ -307,8 +308,9 @@ impl Search<'_> {
             match select_branch(self.problem, &self.state) {
                 Some(branch) => self.stack.push(SearchFrame {
                     cell: branch.cell,
-                    remaining: branch.viable_mask,
+                    remaining: branch.letters,
                     chosen: None,
+                    has_level: false,
                 }),
                 None => {
                     self.report_solution();
@@ -332,21 +334,28 @@ impl Search<'_> {
     /// frame that has one. Returns false once nothing is left to try.
     fn advance(&mut self) -> bool {
         while let Some(frame) = self.stack.last_mut() {
-            if frame.chosen.take().is_some() {
+            if std::mem::take(&mut frame.has_level) {
                 self.state.pop_level();
             }
             while let Some(letter) = frame.next_letter() {
-                self.state.push_level();
-                // Restricting one slot is enough: propagation reaches the other.
+                // After a cell's last letter the search leaves the cell, and undoes the
+                // level above. So that letter needs no level of its own.
+                let has_level = frame.remaining != 0;
+                if has_level {
+                    self.state.push_level();
+                }
                 if self
                     .problem
-                    .restrict(&mut self.state, &[frame.cell], 1 << letter)
+                    .restrict(&mut self.state, frame.cell, 1 << letter)
                 {
                     frame.chosen = Some(letter);
+                    frame.has_level = has_level;
                     return true;
                 }
                 self.state.stats.backtracks += 1;
-                self.state.pop_level();
+                if has_level {
+                    self.state.pop_level();
+                }
             }
             self.stack.pop();
         }
@@ -433,6 +442,7 @@ mod tests {
             cell: SlotPos { slot_id: 0, pos },
             remaining,
             chosen,
+            has_level: chosen.is_some(),
         };
         // Exploring A then E, with B and C untried at the first cell, nothing at the
         // second, and D and F at the third.

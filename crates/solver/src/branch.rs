@@ -8,13 +8,10 @@ use crate::state::SolverState;
 
 /// A cell selected for branching.
 pub(crate) struct BranchPoint {
-    /// The cell, in the slot to restrict (the one with fewer candidates).
+    /// The cell, in the crossing slot with fewer candidates.
     pub(crate) cell: SlotPos,
-    /// Bitmask of viable letters (bit i = letter i is viable, A=0).
-    pub(crate) viable_mask: u32,
-    /// The cell in both slots that cross there. Both entries are the
-    /// same if only one slot is open.
-    pub(crate) affected: [SlotPos; 2],
+    /// The letters to try there, as a mask.
+    pub(crate) letters: u32,
 }
 
 /// Choose a cell to branch on: the best crossing, or if no crossing is open, any
@@ -23,74 +20,56 @@ pub(crate) fn select_branch(problem: &Problem, state: &SolverState) -> Option<Br
     find_best_crossing(problem, state).or_else(|| find_any_open_cell(problem, state))
 }
 
-/// Scan up to `crossing_scan_limit` open crossings (0 = all) and pick the one with the
-/// least estimated work: Σ_l count_a[l] * count_b[l], ties going to fewer letters.
-/// `ConstraintGraph::from_grid` sorts crossings by scan tier, then longest slots, so
-/// those are the ones a limited scan sees.
+/// Look at up to `crossing_scan_limit` open crossings (0 = all) and pick the one with the
+/// least estimated work: the sum over its letters of the words each slot has with that
+/// letter, multiplied. Ties go to fewer letters.
 fn find_best_crossing(problem: &Problem, state: &SolverState) -> Option<BranchPoint> {
-    let Problem { grid, lists, .. } = problem;
-    let scan_limit = problem.config.crossing_scan_limit;
-    let mut best_score = (u64::MAX, u64::MAX);
-    let mut best_choice: Option<BranchPoint> = None;
-    let mut evaluated = 0usize;
+    let scan_limit = match problem.config.crossing_scan_limit {
+        0 => usize::MAX,
+        limit => limit,
+    };
+    // After propagation both slots support exactly the letters they share.
+    let open = problem.graph.crossings.iter().filter_map(|crossing| {
+        let [a, b] = [crossing.a, crossing.b].map(|c| state.domains[c.slot_id].letter_masks[c.pos]);
+        let shared = a & b;
+        (shared.count_ones() > 1).then_some((crossing, shared))
+    });
 
-    for crossing in &problem.graph.crossings {
-        let (a, b) = (crossing.a, crossing.b);
-        let (domain_a, domain_b) = (&state.domains[a.slot_id], &state.domains[b.slot_id]);
-        let (count_a, count_b) = (domain_a.count(), domain_b.count());
-
-        if count_a <= 1 || count_b <= 1 {
-            continue;
-        }
-        if !grid.slots[a.slot_id].is_fill() || !grid.slots[b.slot_id].is_fill() {
-            continue;
-        }
-
-        // The masks never omit a viable letter, so at most one shared letter means
-        // this cell is already decided and cannot be a branch point.
-        let shared_letters = domain_a.letter_masks[a.pos] & domain_b.letter_masks[b.pos];
-        if shared_letters.count_ones() <= 1 {
-            continue;
-        }
-
-        let counts_a = letter_counts_at(domain_a, lists.get(a.slot_id), a.pos, shared_letters);
-        let counts_b = letter_counts_at(domain_b, lists.get(b.slot_id), b.pos, shared_letters);
-
-        // For each viable letter, the product of the counts estimates the size of its
-        // subtree. The sum estimates the total work of branching here.
-        let mut viable_mask = 0u32;
-        let mut work_sum = 0u64;
-        for letter in letters(shared_letters) {
-            if counts_a[letter] > 0 && counts_b[letter] > 0 {
-                viable_mask |= 1u32 << letter;
-                work_sum += counts_a[letter] as u64 * counts_b[letter] as u64;
-            }
-        }
-        let viable_count = viable_mask.count_ones() as u64;
-
-        if viable_count <= 1 {
+    let mut best_score = (u64::MAX, u32::MAX);
+    let mut best = None;
+    for (crossing, shared) in open.take(scan_limit) {
+        let cells = [crossing.a, crossing.b];
+        let [total_a, total_b] = cells.map(|c| state.domains[c.slot_id].count());
+        let num_letters = shared.count_ones();
+        // Each count is at least 1, so x * y >= x + y - 1. Skip the counting if even
+        // that total is too much.
+        if (total_a + total_b - num_letters) as u64 > best_score.0 {
             continue;
         }
 
-        evaluated += 1;
-
-        let score = (work_sum, viable_count);
-
+        let [counts_a, counts_b] = cells.map(|c| {
+            let list = problem.lists.get(c.slot_id);
+            letter_counts_at(&state.domains[c.slot_id], list, c.pos, shared)
+        });
+        debug_assert!(
+            letters(shared).all(|l| counts_a[l] > 0 && counts_b[l] > 0),
+            "masks are not exact"
+        );
+        let work = letters(shared).map(|l| counts_a[l] as u64 * counts_b[l] as u64);
+        let score = (work.sum(), num_letters);
         if score < best_score {
             best_score = score;
-            best_choice = Some(BranchPoint {
-                cell: if count_a <= count_b { a } else { b },
-                viable_mask,
-                affected: [a, b],
+            best = Some(BranchPoint {
+                cell: if total_a <= total_b {
+                    cells[0]
+                } else {
+                    cells[1]
+                },
+                letters: shared,
             });
         }
-
-        if scan_limit > 0 && evaluated >= scan_limit {
-            break;
-        }
     }
-
-    best_choice
+    best
 }
 
 /// Pick an open cell in the undecided slot with the fewest candidates. Only needed
@@ -105,14 +84,73 @@ fn find_any_open_cell(problem: &Problem, state: &SolverState) -> Option<BranchPo
     // first position: always branching there could make no progress.
     let list = problem.lists.get(slot_id);
     let open_cell = (0..slot.len).find_map(|pos| {
-        let viable_mask = letters_at(&state.domains[slot_id], list, pos);
+        let letters = letters_at(&state.domains[slot_id], list, pos);
         let cell = SlotPos { slot_id, pos };
-        (viable_mask.count_ones() > 1).then_some(BranchPoint {
-            cell,
-            viable_mask,
-            affected: [cell, cell],
-        })
+        (letters.count_ones() > 1).then_some(BranchPoint { cell, letters })
     });
     debug_assert!(open_cell.is_some(), "two candidates are the same word");
     open_cell
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::SearchConfig;
+    use crate::test_utils::open_square_dict;
+    use orca_core::grid::Grid;
+
+    /// The bounded scan must pick what counting every crossing in full would pick.
+    #[test]
+    fn best_crossing_matches_a_full_count() {
+        let dict = open_square_dict();
+        let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
+        for crossing_scan_limit in [0, 1, 4] {
+            let config = SearchConfig {
+                crossing_scan_limit,
+                ..SearchConfig::default()
+            };
+            let (problem, mut state) = Problem::new(&grid, &dict, &config).unwrap();
+            let work = |state: &SolverState, a: SlotPos, b: SlotPos| {
+                let words = |cell: SlotPos| {
+                    let list = problem.lists.get(cell.slot_id);
+                    let ids = state.domains[cell.slot_id].candidates().iter();
+                    ids.map(move |id| list.letters(id)[cell.pos])
+                };
+                words(a)
+                    .map(|l| words(b).filter(|&other| other == l).count())
+                    .sum::<usize>()
+            };
+            let mut checked = 0;
+            for (slot_id, pos) in (0..6).flat_map(|slot| (0..3).map(move |pos| (slot, pos))) {
+                for letter in 0..5 {
+                    state.push_level();
+                    if problem.restrict(&mut state, SlotPos { slot_id, pos }, 1 << letter) {
+                        let letters_of = |cell: SlotPos| {
+                            letters_at(
+                                &state.domains[cell.slot_id],
+                                problem.lists.get(cell.slot_id),
+                                cell.pos,
+                            )
+                        };
+                        let open = problem.graph.crossings.iter();
+                        let open = open.filter(|c| letters_of(c.a).count_ones() > 1);
+                        let limit =
+                            [crossing_scan_limit, usize::MAX][(crossing_scan_limit == 0) as usize];
+                        let expected = open
+                            .take(limit)
+                            .min_by_key(|c| (work(&state, c.a, c.b), letters_of(c.a).count_ones()));
+                        let found = find_best_crossing(&problem, &state);
+                        assert_eq!(found.is_some(), expected.is_some());
+                        if let Some((found, expected)) = found.zip(expected) {
+                            assert!([expected.a, expected.b].contains(&found.cell));
+                            assert_eq!(found.letters, letters_of(expected.a));
+                            checked += 1;
+                        }
+                    }
+                    state.pop_level();
+                }
+            }
+            assert!(checked > 0);
+        }
+    }
 }

@@ -50,7 +50,7 @@ impl<'d> WordLists<'d> {
             if domain.count() as usize * MIN_SHRINK > list.words.len() {
                 continue;
             }
-            let new = list.subset(domain.candidates());
+            let new = list.subset(domain.candidates().bits());
             domain.renumber(&new);
             *list = Cow::Owned(new);
         }
@@ -62,15 +62,14 @@ impl<'d> WordLists<'d> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constraint::ConstraintGraph;
     use crate::propagate::initial_propagate;
     use crate::search::{solve_grid, SearchConfig};
-    use crate::test_utils::{init_state, test_dict};
+    use crate::test_utils::{set_up, test_dict};
 
     fn words(lists: &WordLists, state: &SolverState) -> Vec<Vec<String>> {
         let slot_words = |(slot, domain): (usize, &crate::state::SlotDomain)| {
             let list = lists.get(slot);
-            let ids = domain.iter_candidates();
+            let ids = domain.candidates().iter();
             ids.map(|id| list.words[id].clone()).collect()
         };
         state.domains.iter().enumerate().map(slot_words).collect()
@@ -80,9 +79,7 @@ mod tests {
     fn compacting_keeps_every_candidate() {
         let dict = test_dict();
         let grid = Grid::parse("5 3\nC..\n.#.\n...\n###\n...\n").unwrap();
-        let graph = ConstraintGraph::from_grid(&grid);
-        let mut lists = WordLists::new(&grid, &dict);
-        let mut state = init_state(&grid, &dict);
+        let (graph, mut lists, mut state) = set_up(&grid, &dict);
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
 
         let before = words(&lists, &state);

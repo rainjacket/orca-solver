@@ -79,16 +79,16 @@ struct QueueEntry {
     spec: PartitionSpec,
 }
 
-/// A branching cell limited to some letters, in both slots that cross there.
+/// A cell limited to some letters.
 struct Restriction {
-    affected: [SlotPos; 2],
+    cell: SlotPos,
     letters: u32,
 }
 
 impl Eq for QueueEntry {}
 impl PartialEq for QueueEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.weight == other.weight
+        self.cmp(other).is_eq()
     }
 }
 impl PartialOrd for QueueEntry {
@@ -98,9 +98,7 @@ impl PartialOrd for QueueEntry {
 }
 impl Ord for QueueEntry {
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.weight
-            .partial_cmp(&other.weight)
-            .unwrap_or(CmpOrdering::Equal)
+        self.weight.total_cmp(&other.weight)
     }
 }
 
@@ -135,9 +133,8 @@ impl PreparedSearch<'_> {
         let start = std::time::Instant::now();
         let PreparedSearch { problem, mut state } = self;
         let grid = problem.grid;
-        let restrict = |state: &mut SolverState, r: &Restriction| {
-            problem.restrict(state, &r.affected, r.letters)
-        };
+        let restrict =
+            |state: &mut SolverState, r: &Restriction| problem.restrict(state, r.cell, r.letters);
 
         let mut heap: BinaryHeap<QueueEntry> = BinaryHeap::new();
         let mut finished: Vec<PartitionSpec> = Vec::new();
@@ -171,18 +168,16 @@ impl PreparedSearch<'_> {
 
             splits += 1;
             let domains = Rc::new(PackedDomains::pack(&state.domains, grid));
-            for letters in group_letters(branch.viable_mask, budget) {
+            for letters in group_letters(branch.letters, budget) {
                 state.push_level();
-                let restriction = Restriction {
-                    affected: branch.affected,
-                    letters,
-                };
+                let cell = branch.cell;
+                let restriction = Restriction { cell, letters };
                 if restrict(&mut state, &restriction) {
                     heap.push(QueueEntry {
                         weight: partition_weight(&state, grid),
                         parent: Rc::clone(&domains),
                         restriction: Some(restriction),
-                        spec: entry.spec.seed(grid.coords(branch.cell), letters),
+                        spec: entry.spec.seed(grid.coords(cell), letters),
                     });
                 }
                 state.pop_level();
@@ -210,10 +205,9 @@ impl PreparedSearch<'_> {
 /// each, more when the partition budget is nearly used up.
 fn group_letters(mask: u32, max_groups: usize) -> Vec<u32> {
     let mut groups = vec![0u32; max_groups.min(mask.count_ones() as usize)];
-    let letters = (0..26).map(|l| 1u32 << l).filter(|bit| mask & bit != 0);
-    for (i, bit) in letters.enumerate() {
+    for (i, letter) in letters(mask).enumerate() {
         let group = i % groups.len();
-        groups[group] |= bit;
+        groups[group] |= 1 << letter;
     }
     groups
 }
@@ -223,7 +217,7 @@ mod tests {
     use super::*;
 
     use crate::search::{resolve_cell, solve_grid};
-    use crate::test_utils::test_dict;
+    use crate::test_utils::{open_square_dict, test_dict};
 
     #[test]
     fn test_generate_partitions_groups_when_budget_exceeded() {
@@ -264,13 +258,7 @@ mod tests {
     /// fills of the undivided search.
     #[test]
     fn symmetry_breaking_leaves_no_dead_partitions() {
-        // A third of all three-letter words over A-E.
-        let words = (0..125).filter(|i| i % 3 == 0);
-        let letter = |i: usize| (b'A' + (i % 5) as u8) as char;
-        let text: String = words
-            .map(|i| format!("{}{}{};50\n", letter(i / 25), letter(i / 5), letter(i)))
-            .collect();
-        let dict = Dictionary::parse(&text).unwrap();
+        let dict = open_square_dict();
         let grid_text = "3 3\n...\n...\n...\n";
         let grid = Grid::parse(grid_text).unwrap();
         let config = SearchConfig {

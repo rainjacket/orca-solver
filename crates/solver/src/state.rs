@@ -37,25 +37,17 @@ impl SlotDomain {
             waiting: 0,
         }
     }
-    pub fn candidates(&self) -> &BitSet {
-        debug_assert_eq!(self.waiting, 0, "limits not applied yet");
-        self.values.bits()
-    }
-    pub fn count(&self) -> u32 {
-        debug_assert_eq!(self.waiting, 0, "limits not applied yet");
-        self.values.count()
-    }
-    pub(crate) fn values(&self) -> &CandidateSet {
+    pub fn candidates(&self) -> &CandidateSet {
         debug_assert_eq!(self.waiting, 0, "limits not applied yet");
         &self.values
     }
-    pub fn iter_candidates(&self) -> impl Iterator<Item = usize> + '_ {
-        self.values.iter()
+    pub fn count(&self) -> u32 {
+        self.candidates().count()
     }
     /// Remove words without going through the letter masks.
     #[cfg(test)]
     pub(crate) fn intersect(&mut self, other: &BitSet) {
-        self.values.intersect(other.blocks());
+        self.values.intersect(other);
         self.forget_limits();
     }
     /// Allow only some letters at a position from now on.
@@ -71,7 +63,7 @@ impl SlotDomain {
     pub(crate) fn apply_limits(&mut self, list: &WordList) -> u32 {
         let before = self.values.count();
         for pos in bits(self.waiting.into()) {
-            list.intersect_letter_union(pos, self.letter_masks[pos], &mut self.values);
+            list.limit_letters(pos, self.letter_masks[pos], &mut self.values);
         }
         self.forget_limits();
         before - self.count()
@@ -80,9 +72,6 @@ impl SlotDomain {
     fn forget_limits(&mut self) {
         self.waiting = 0;
         self.expected_count = self.values.count() as f32;
-    }
-    pub fn is_empty(&self) -> bool {
-        self.count() == 0
     }
     /// Switch to the ids of `list`, which holds exactly this domain's words.
     pub(crate) fn renumber(&mut self, list: &WordList) {
@@ -261,7 +250,7 @@ mod tests {
     use crate::test_utils::test_dict;
     use crate::word_lists::WordLists;
     fn trim(domain: &mut SlotDomain, count: usize) {
-        let mut filter = domain.candidates().clone();
+        let mut filter = domain.candidates().bits().clone();
         let ids: Vec<_> = filter.iter_ones().skip(count).collect();
         for i in ids {
             filter.blocks_mut()[i / 64] &= !(1 << (i % 64));
@@ -369,7 +358,7 @@ mod tests {
         state.pop_level();
         assert_eq!(state.domains[0].count(), 2);
         state.pop_level();
-        assert_eq!(state.domains[0].candidates(), &list.all);
+        assert_eq!(state.domains[0].candidates().bits(), &list.all);
         assert_eq!(state.domains[0].letter_masks, [ALL_LETTERS; MAX_SLOT_LEN]);
     }
     #[test]
@@ -384,20 +373,20 @@ mod tests {
                 filter.set(i);
             }
             state.domains[0].intersect(&filter);
-            let parent = state.domains[0].candidates().clone();
+            let parent = state.domains[0].candidates().bits().clone();
             state.push_level();
             state.save_domain(0);
             state.domains[0].intersect(&BitSet::new(4097));
-            assert_eq!(state.clone().domains[0].iter_candidates().count(), 0);
+            assert_eq!(state.clone().domains[0].candidates().iter().count(), 0);
             state.pop_level();
             assert_eq!(
-                state.domains[0].iter_candidates().collect::<Vec<_>>(),
+                state.domains[0].candidates().iter().collect::<Vec<_>>(),
                 parent.iter_ones().collect::<Vec<_>>()
             );
             state.save_domain(0);
             state.pop_level();
-            assert_eq!(state.domains[0].candidates(), &root);
-            assert_eq!(state.domains[0].iter_candidates().count(), 4097);
+            assert_eq!(state.domains[0].candidates().bits(), &root);
+            assert_eq!(state.domains[0].candidates().iter().count(), 4097);
             assert_eq!(state.domains[0].count(), 4097);
         }
     }

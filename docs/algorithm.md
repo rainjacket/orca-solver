@@ -22,12 +22,12 @@ Orca processes slots in **priority queue order**, always propagating from the sl
 - **Compact word lists**: After initial propagation, a slot that keeps at most a third of its list gets a list of only the surviving words, so later filters are narrower. The search visits the same nodes.
 - **Precomputed letter_bits**: For each (slot_length, position, letter), a bitset marks which words have that letter at that position. Filtering a domain to "words with letter L at position P" is a single bitwise AND.
 - **Incremental counting**: Domain sizes are maintained incrementally (tracking removed bits) rather than recomputed from scratch.
-- **Small-domain discovery**: With at most 1 candidate per 64-word block of the slot's list, discover viable letters at all crossing positions in one pass through surviving words, skipping empty 64-bit blocks. Larger domains use persistent masks and witnesses: the block where each letter was last supported.
-- **Persistent discovery caches**: Skip letters already ruled out; check the block that last supported a letter before searching the rest. Letter masks are restored with domain snapshots; witnesses are revalidated on every use.
+- **Small-domain discovery**: With at most 3 candidates per 64-word block of the slot's list, discover viable letters at all crossing positions in one pass through surviving words, skipping empty 64-bit blocks. Larger domains use persistent masks and witnesses: the block where each letter was last supported.
+- **Persistent discovery caches**: Skip letters already ruled out, and cells down to one letter; check the block that last supported a letter before searching the rest. Letter masks are restored with domain snapshots; witnesses are revalidated on every use.
 - **Waiting limits**: A crossing only narrows the neighbor's letter mask, or does nothing if the mask already fits. When the neighbor's turn comes, all its waiting limits are applied to its words. Until then its size is estimated from how common the remaining letters are.
 - **Grouped filter tables**: Once viable letters are known, combine at most six precomputed bitsets from the groups AEHIOU / BCGMP / DLNRST / FKVWY / JXZ / Q and fuse their union with the domain intersection, avoiding a temporary filter.
 - **Hybrid bitset scans**: Filter and count only at the nonempty blocks when they are fewer than half, otherwise at every block, which vectorizes.
-- **Exact heuristic counts**: SoCDP counts supporting words for each letter both slots still allow, reading the words of small domains and using bitset intersection counts for larger ones. This is separate from propagation's existence tests.
+- **Exact heuristic counts**: SoCDP counts supporting words for each letter both slots still allow, reading the words of small domains and using bitset intersection counts for larger ones. Crossings whose candidate counts alone rule them out are not counted. This is separate from propagation's existence tests.
 
 See [Propagation and backtracking](propagation.md) for cache lifetimes, snapshot rules, memory costs and implementation details.
 
