@@ -1,8 +1,10 @@
 //! Candidate storage. Mutations keep bits, count, and nonempty-block index together.
+//!
+//! Two rules pick the fastest way to go through a domain:
+//! - `few_words`: read the words themselves instead of combining bitsets.
+//! - `few_blocks`: combine bitsets only at the nonempty blocks instead of at all of
+//!   them. Visiting all is wasteful but simple enough to vectorize.
 use crate::bitset::{bits, BitSet};
-
-/// Bitsets to OR together, and how many of them are used.
-pub(crate) type Union<'a> = ([&'a [u64]; 6], usize);
 
 /// A word domain with an exact index of its nonzero 64-bit blocks.
 /// Cloning restores all derived metadata together with the candidate bits.
@@ -59,8 +61,41 @@ impl CandidateSet {
         self.count
     }
 
-    /// Always skip empty blocks when enumerating candidates. The density switch
-    /// below applies only to filtering, not to this iterator.
+    /// At most one word per block on average, counting empty blocks.
+    #[inline]
+    pub fn few_words(&self) -> bool {
+        self.count as usize <= self.bits.blocks().len()
+    }
+    /// Fewer than half of the blocks are nonempty.
+    #[inline]
+    fn few_blocks(&self) -> bool {
+        self.active.len() * 2 < self.bits.blocks().len()
+    }
+    /// How many candidates are in `other`.
+    #[inline]
+    pub fn count_in(&self, other: &BitSet) -> u32 {
+        let (ours, theirs) = (self.bits.blocks(), other.blocks());
+        if self.few_blocks() {
+            let shared = |&i: &u32| (ours[i as usize] & theirs[i as usize]).count_ones();
+            self.active.iter().map(shared).sum()
+        } else {
+            let pairs = ours.iter().zip(theirs);
+            pairs.map(|(a, b)| (a & b).count_ones()).sum()
+        }
+    }
+    /// A block with a candidate that is in `other`, trying block `hint` first.
+    /// A search that can stop early gains nothing from visiting all blocks.
+    #[inline]
+    pub fn find_block_in(&self, other: &BitSet, hint: u32) -> Option<u32> {
+        let (ours, theirs) = (self.bits.blocks(), other.blocks());
+        let shares = |i: u32| ours[i as usize] & theirs[i as usize] != 0;
+        if shares(hint) {
+            return Some(hint);
+        }
+        self.active.iter().copied().find(|&i| shares(i))
+    }
+
+    /// Enumerate the candidates in order.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.active.iter().flat_map(|&i| {
             let i = i as usize;
@@ -146,38 +181,21 @@ impl CandidateSet {
             _ => unreachable!(),
         }
     }
-    /// Whether at least 25% of blocks are nonempty, so that visiting all of them in
-    /// order is faster than going through the index.
-    pub(crate) fn is_dense(&self) -> bool {
-        self.active.len() >= self.bits.blocks().len().div_ceil(4)
-    }
-    /// Intersect with several unions in one pass over the nonempty blocks, leaving
-    /// each block as soon as it is empty.
-    pub(crate) fn intersect_unions(&mut self, unions: &[Union]) {
-        let blocks = self.bits.blocks_mut();
-        let mut count = 0;
-        self.active.retain(|&i| {
-            let i = i as usize;
-            let mut word = blocks[i];
-            for (sources, used) in unions {
-                word &= sources[..*used].iter().fold(0, |acc, s| acc | s[i]);
-                if word == 0 {
-                    break;
-                }
-            }
-            blocks[i] = word;
-            count += word.count_ones();
-            word != 0
-        });
-        self.count = count;
-    }
     /// Keep source count static so dense loops can be unrolled/vectorized.
     #[inline]
     fn intersect_sources<const N: usize>(&mut self, sources: &[&[u64]; 6]) -> u32 {
-        let dense = self.is_dense();
+        let few_blocks = self.few_blocks();
         let blocks = self.bits.blocks_mut();
         let mut removed = 0;
-        if dense {
+        if few_blocks {
+            self.active.retain(|&i| {
+                let i = i as usize;
+                let filter = union_at::<N>(sources, i);
+                removed += (blocks[i] & !filter).count_ones();
+                blocks[i] &= filter;
+                blocks[i] != 0
+            });
+        } else {
             for (i, word) in blocks.iter_mut().enumerate() {
                 let filter = union_at::<N>(sources, i);
                 removed += (*word & !filter).count_ones();
@@ -186,14 +204,6 @@ impl CandidateSet {
             if removed != 0 {
                 self.active.retain(|&i| blocks[i as usize] != 0);
             }
-        } else {
-            self.active.retain(|&i| {
-                let i = i as usize;
-                let filter = union_at::<N>(sources, i);
-                removed += (blocks[i] & !filter).count_ones();
-                blocks[i] &= filter;
-                blocks[i] != 0
-            });
         }
         self.count -= removed;
         removed
@@ -230,8 +240,8 @@ mod tests {
     #[test]
     fn dense_sparse_and_tail_blocks_match_reference() {
         for len in [0, 1, 63, 64, 65, 255, 256, 257, 4097] {
-            // Include the exact 25% boundary and sparse/dense cases on either side.
-            for stride in [1, 2, 4, 5, 64, 1000] {
+            // Strides 127 to 129 straddle the point where half of the blocks are nonempty.
+            for stride in [1, 5, 64, 127, 128, 129, 1000] {
                 let mut initial = BitSet::new(len);
                 for i in (0..len).step_by(stride) {
                     initial.set(i);
@@ -247,6 +257,15 @@ mod tests {
                         *b &= random;
                     }
                     let before = reference.count_ones();
+                    let shared: Vec<_> = d.iter().filter(|&i| filter.test(i)).collect();
+                    assert_eq!(d.count_in(&filter) as usize, shared.len());
+                    for hint in 0..filter.blocks().len() as u32 {
+                        let found = d.find_block_in(&filter, hint);
+                        let mut blocks = shared.iter().map(|&i| i as u32 / 64);
+                        let first = blocks.clone().next();
+                        let expected = blocks.find(|&i| i == hint).or(first);
+                        assert_eq!(found, expected);
+                    }
                     reference.and_with(&filter);
                     assert_eq!(
                         d.intersect(filter.blocks()),

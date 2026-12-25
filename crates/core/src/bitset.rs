@@ -80,30 +80,6 @@ impl BitSet {
         any_set != 0
     }
 
-    /// Count of set bits in the intersection with another bitset.
-    #[inline]
-    pub fn count_intersection(&self, other: &BitSet) -> u32 {
-        debug_assert_eq!(self.blocks.len(), other.blocks.len());
-        self.blocks
-            .iter()
-            .zip(other.blocks.iter())
-            .map(|(&a, &b)| (a & b).count_ones())
-            .sum()
-    }
-
-    /// Check if intersection is non-empty without mutating either bitset.
-    /// Short-circuits on first non-zero block.
-    #[inline]
-    pub fn has_intersection(&self, other: &BitSet) -> bool {
-        debug_assert_eq!(self.blocks.len(), other.blocks.len());
-        for (&a, &b) in self.blocks.iter().zip(other.blocks.iter()) {
-            if a & b != 0 {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Iterate over indices of set bits.
     #[inline]
     pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
@@ -249,19 +225,6 @@ mod tests {
         let non_empty = a.and_with(&b);
         assert!(!non_empty);
         assert!(a.is_clear());
-    }
-
-    #[test]
-    fn test_has_intersection() {
-        let mut a = BitSet::new(128);
-        let mut b = BitSet::new(128);
-        a.set(50);
-        b.set(50);
-
-        assert!(a.has_intersection(&b));
-
-        let c = BitSet::new(128);
-        assert!(!a.has_intersection(&c));
     }
 
     #[test]

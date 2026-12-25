@@ -2314,7 +2314,7 @@ var animData = { anim15: renderAnimGrid('anim15',
 
 <ul>
 <li>
-    <strong>Small domain carve-out.</strong> When few candidates remain (at most two per 64-bit chunk of the full bitset, on average), Orca scans A&rsquo;s remaining words, skipping empty chunks, to discover letters at all crossing positions in one pass. Fuller domains use bitset support checks, skipping letters previously ruled out.
+    <strong>Small domain carve-out.</strong> When few candidates remain (at most one per 64-bit chunk of the full bitset, on average), Orca scans A&rsquo;s remaining words, skipping empty chunks, to discover letters at all crossing positions in one pass. Fuller domains use bitset support checks, skipping letters previously ruled out.
 </li>
 <li>
     <strong>Remembering where support was found.</strong> For each possible crossing letter, Orca remembers which 64-bit chunk last held a word with that letter. Next time, it rechecks that chunk first.
@@ -2328,7 +2328,7 @@ var animData = { anim15: renderAnimGrid('anim15',
     <strong>Skipping redundant work.</strong> Each domain tracks which letters it still allows in each square. If A still supports every letter B allows at the crossing, the filter can&rsquo;t remove anything, so skip it.
 </li>
 <li>
-    <strong>Pooling filters.</strong> Several crossings often filter B before its turn in the queue. Orca collects these filters and applies them together in one pass when B&rsquo;s turn comes. Until then, B&rsquo;s place in the queue is based on an estimate of its size, using how common its remaining letters are.
+    <strong>Pooling filters.</strong> Several crossings often filter B before its turn in the queue. Orca collects these filters and applies them all when B&rsquo;s turn comes. Until then, B&rsquo;s place in the queue is based on an estimate of its size, using how common its remaining letters are.
 </li>
 <li>
     <strong>Precomputed letter combinations.</strong> Orca groups the alphabet into <code>AEHIOU / BCGMP / DLNRST / FKVWY / JXZ / Q</code> and precomputes the OR for each group&rsquo;s possible subsets. The allowed-letter filter therefore combines at most six bitsets instead of up to 26.
@@ -2337,7 +2337,7 @@ var animData = { anim15: renderAnimGrid('anim15',
     <strong>Building and applying together.</strong> Orca never materializes the whole filter. It builds each 64-bit chunk and immediately ANDs it into B&rsquo;s domain, counting candidates along the way.
 </li>
 <li>
-    <strong>Skipping empty chunks.</strong> If fewer than 25% of B&rsquo;s chunks are nonempty, Orca builds and applies the filter only at those chunks. Otherwise, a full bitset scan is faster.
+    <strong>Skipping empty chunks.</strong> If fewer than half of B&rsquo;s chunks are nonempty, Orca builds and applies the filter only at those chunks. Otherwise, a full bitset scan is faster.
 </li>
 </ul>
 

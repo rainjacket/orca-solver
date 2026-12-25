@@ -34,23 +34,10 @@ fn bench_iter_ones_sparse(c: &mut Criterion) {
     });
 }
 
-fn bench_has_intersection_100k(c: &mut Criterion) {
-    let mut a = BitSet::new(100_000);
-    let mut b = BitSet::new(100_000);
-    a.set(99_999);
-    b.set(99_999);
-    c.bench_function("has_intersection 100K bits (worst case)", |bencher| {
-        bencher.iter(|| {
-            black_box(a.has_intersection(black_box(&b)));
-        });
-    });
-}
-
 criterion_group!(
     benches,
     bench_and_with_100k,
     bench_count_ones_100k,
-    bench_iter_ones_sparse,
-    bench_has_intersection_100k
+    bench_iter_ones_sparse
 );
 criterion_main!(benches);

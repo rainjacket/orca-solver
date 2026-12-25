@@ -1,31 +1,14 @@
 //! AC-3 constraint propagation with priority queue (smallest domain first).
 //! Find which letters a slot still supports, then limit its crossings to them. The
-//! crossing slots drop words when their own turn comes, for all limits at once.
+//! crossing slots drop words when their own turn comes.
 
 use crate::constraint::{ConstraintGraph, Link};
-use orca_core::bitset::{bits, ALL_LETTERS};
+use orca_core::bitset::{bits, letters, ALL_LETTERS};
 use orca_core::dict::WordList;
 use orca_core::grid::{Grid, SlotPos};
 
 use crate::state::{SlotDomain, SolverState, MAX_SLOT_LEN};
 use crate::word_lists::WordLists;
-
-// Reading candidates one by one costs time per candidate, while bitset checks cost
-// time per 64-word block of the slot's list. Lists vary from one block to hundreds,
-// so these cutoffs are candidates per block. Search time is nearly flat around both:
-// 1.5 to 3 for propagation and 2 to 6 for counting are within about 1%.
-
-/// Up to this density, propagation reads candidates; above it, it uses witnesses.
-const PROPAGATION_WORDS_PER_BLOCK: usize = 2;
-/// The same for exact letter counts and standalone discovery, which need more
-/// bitset work because they have no witnesses.
-const COUNTING_WORDS_PER_BLOCK: usize = 4;
-
-/// Whether `count` candidates of a slot using `list` are few enough to read.
-#[inline]
-fn few_candidates(count: u32, list: &WordList, words_per_block: usize) -> bool {
-    count as usize <= words_per_block * list.all.blocks().len()
-}
 
 /// Propagate arc consistency (AC-3) from the queued slots.
 ///
@@ -64,7 +47,6 @@ pub(crate) fn propagate(
 }
 
 /// Resolve supports using restored negative bounds and revalidated positive hints.
-/// The word-iteration cutoff is independent of the neighbor's filtering strategy.
 #[inline]
 fn discover_crossing_letters(
     state: &mut SolverState,
@@ -73,15 +55,10 @@ fn discover_crossing_letters(
     slot_id: usize,
 ) -> [u32; MAX_SLOT_LEN] {
     let mut possible_at_pos = state.domains[slot_id].letter_masks;
-    let use_witnesses = !few_candidates(
-        state.domains[slot_id].count(),
-        list,
-        PROPAGATION_WORDS_PER_BLOCK,
-    );
-    if use_witnesses {
+    if !state.domains[slot_id].values().few_words() {
         for &Link { id, pos, .. } in &graph.links[slot_id] {
             possible_at_pos[pos] = state.prop_witnesses[id].letters(
-                state.domains[slot_id].candidates(),
+                state.domains[slot_id].values(),
                 list,
                 pos,
                 possible_at_pos[pos],
@@ -109,7 +86,7 @@ fn discover_crossing_letters(
 }
 
 /// Discover letters at all requested crossing positions in one pass over words.
-/// Used for propagation domains within PROPAGATION_WORDS_PER_BLOCK.
+/// Used when a domain has few words.
 /// Requested positions are overwritten; other positions retain their bounds.
 #[inline]
 fn batch_compute_possible_letters(
@@ -141,20 +118,17 @@ fn batch_compute_possible_letters(
     }
 }
 
-/// Compute per-letter counts at a single position in a slot's domain.
-///
-/// Returns a `[u32; 26]` array where entry `i` is the number of candidate words
-/// that have letter `i` (A=0) at position `pos`. Sparse domains
-/// (within COUNTING_WORDS_PER_BLOCK) iterate candidates directly. Others
-/// use bitset intersection (`count_intersection`) which also returns exact counts.
+/// How many candidates have each of the letters `among` at a position. Counts of other
+/// letters are unspecified.
 #[inline]
-pub(crate) fn compute_letter_counts_at(
+pub(crate) fn letter_counts_at(
     domain: &SlotDomain,
     list: &WordList,
     pos: usize,
+    among: u32,
 ) -> [u32; 26] {
     let mut counts = [0u32; 26];
-    if few_candidates(domain.count(), list, COUNTING_WORDS_PER_BLOCK) {
+    if domain.values().few_words() {
         let word_len = list.word_len();
         let word_bytes = &list.word_bytes;
         // `for_each` walks block by block, without the flattened iterator's
@@ -163,45 +137,20 @@ pub(crate) fn compute_letter_counts_at(
             counts[word_bytes[word_id * word_len + pos] as usize] += 1;
         });
     } else {
-        for (count, letter_bits) in counts.iter_mut().zip(&list.letter_bits[pos]) {
-            *count = domain.candidates().count_intersection(letter_bits);
+        for letter in letters(among) {
+            counts[letter] = domain.values().count_in(&list.letter_bits[pos][letter]);
         }
     }
     counts
 }
 
-/// Compute possible letters at a single position in a slot's domain.
-///
-/// Returns a u32 bitmask where bit `i` is set if letter `i` (A=0) appears at
-/// `pos` in at least one candidate word in the domain.
-///
-/// Standalone discovery has no persistent cache: sparse domains
-/// iterate candidates directly; others use per-letter bitset intersection.
+/// The letters that candidates have at a position, as a mask.
 #[inline]
-pub(crate) fn compute_possible_letters_at(domain: &SlotDomain, list: &WordList, pos: usize) -> u32 {
-    if few_candidates(domain.count(), list, COUNTING_WORDS_PER_BLOCK) {
-        let word_len = list.word_len();
-        let word_bytes = &list.word_bytes;
-        let mut letters = 0u32;
-        for word_id in domain.iter_candidates() {
-            letters |= 1u32 << word_bytes[word_id * word_len + pos];
-            if letters == ALL_LETTERS {
-                break;
-            }
-        }
-        letters
-    } else {
-        let mut letters = 0u32;
-        for letter in 0..26u8 {
-            if domain
-                .candidates()
-                .has_intersection(&list.letter_bits[pos][letter as usize])
-            {
-                letters |= 1u32 << letter;
-            }
-        }
-        letters
-    }
+pub(crate) fn letters_at(domain: &SlotDomain, list: &WordList, pos: usize) -> u32 {
+    let allowed = domain.letter_masks[pos];
+    let counts = letter_counts_at(domain, list, pos, allowed);
+    let present = letters(allowed).filter(|&letter| counts[letter] > 0);
+    present.fold(0, |mask, letter| mask | 1 << letter)
 }
 
 /// Initial propagation: apply pre-filled letter constraints to all slots.
@@ -247,10 +196,8 @@ pub(crate) fn enforce_cell_symmetry(
         let list_a = lists.get(cell_a.slot_id);
         let list_b = lists.get(cell_b.slot_id);
 
-        let possible_a =
-            compute_possible_letters_at(&state.domains[cell_a.slot_id], list_a, cell_a.pos);
-        let possible_b =
-            compute_possible_letters_at(&state.domains[cell_b.slot_id], list_b, cell_b.pos);
+        let possible_a = letters_at(&state.domains[cell_a.slot_id], list_a, cell_a.pos);
+        let possible_b = letters_at(&state.domains[cell_b.slot_id], list_b, cell_b.pos);
 
         if possible_a == 0 || possible_b == 0 {
             return None;
@@ -380,7 +327,7 @@ mod tests {
         let domain = SlotDomain::new(list.all.clone());
 
         // Position 0: first letters of all words (A, C, D, O, R, T)
-        let letters = compute_possible_letters_at(&domain, list, 0);
+        let letters = letters_at(&domain, list, 0);
         assert!(letters & (1 << 0) != 0, "A should be possible at pos 0"); // A (ACE, AGE, ARC, ATE)
         assert!(letters & (1 << 2) != 0, "C should be possible at pos 0"); // C (CAT, CAR, COT)
         assert!(letters & (1 << 3) != 0, "D should be possible at pos 0"); // D (DOG, DOT)
@@ -396,7 +343,7 @@ mod tests {
         let list = dict.word_list(3).unwrap();
         let domain = SlotDomain::new(list.all.clone());
 
-        let counts = compute_letter_counts_at(&domain, list, 0);
+        let counts = letter_counts_at(&domain, list, 0, ALL_LETTERS);
         // Sum of all counts at position 0 should equal total words
         let total: u32 = counts.iter().sum();
         assert_eq!(total, 16, "Letter counts at pos 0 should sum to word count");
@@ -416,7 +363,7 @@ mod tests {
         let cell_a = SlotPos { slot_id: 0, pos: 0 };
         let cell_b = SlotPos { slot_id: 0, pos: 2 };
         let letters = |state: &SolverState, cell: SlotPos| {
-            compute_possible_letters_at(&state.domains[0], lists.get(0), cell.pos)
+            letters_at(&state.domains[0], lists.get(0), cell.pos)
         };
         assert_eq!(letters(&state, cell_a), 0b11111);
 
@@ -468,19 +415,13 @@ mod cached_mask_tests {
                 domain = list.all.clone();
                 letters.fill(ALL_LETTERS); // New propagation call after backtracking.
             }
-            assert!(!few_candidates(
-                domain.count_ones(),
-                list,
-                COUNTING_WORDS_PER_BLOCK
-            ));
+            let domain = SlotDomain::new(domain.clone());
+            assert!(!domain.values().few_words());
             for pos in 0..3 {
-                letters[pos] = witnesses[pos].letters(&domain, list, pos, letters[pos]);
+                letters[pos] = witnesses[pos].letters(domain.values(), list, pos, letters[pos]);
             }
             for (pos, &mask) in letters.iter().take(3).enumerate() {
-                assert_eq!(
-                    mask,
-                    compute_possible_letters_at(&SlotDomain::new(domain.clone()), list, pos)
-                );
+                assert_eq!(mask, letters_at(&domain, list, pos));
             }
         }
     }
@@ -507,18 +448,14 @@ mod persistent_mask_tests {
     fn refresh(state: &mut SolverState, list: &WordList) {
         let d = &mut state.domains[0];
         let mut masks = d.letter_masks;
-        for (pos, mask) in masks.iter().take(3).enumerate() {
-            assert_eq!(
-                d.iter_candidates().collect::<Vec<_>>(),
-                d.candidates().iter_ones().collect::<Vec<_>>()
-            );
-            assert_eq!(d.count(), d.candidates().count_ones());
-            let exact = compute_possible_letters_at(d, list, pos);
-            assert_eq!(exact & !mask, 0, "cached mask must never exclude support");
-        }
+        assert_eq!(
+            d.iter_candidates().collect::<Vec<_>>(),
+            d.candidates().iter_ones().collect::<Vec<_>>()
+        );
+        assert_eq!(d.count(), d.candidates().count_ones());
         batch_compute_possible_letters(d, list, 7, &mut masks);
         for (pos, mask) in masks.iter().take(3).enumerate() {
-            assert_eq!(*mask, compute_possible_letters_at(d, list, pos));
+            assert_eq!(*mask, letters_at(d, list, pos), "a mask omits a letter");
         }
         d.letter_masks = masks;
     }
@@ -659,7 +596,7 @@ mod propagation_cache_tests {
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
         let root = state.domains.clone();
         let list = dict.word_list(3).unwrap();
-        let cutoff = PROPAGATION_WORDS_PER_BLOCK * list.all.blocks().len();
+        let cutoff = list.all.blocks().len();
         for count in [600, cutoff + 1, cutoff, 1, cutoff, cutoff + 1, 600] {
             state.push_level();
             state.save_domain(0);
