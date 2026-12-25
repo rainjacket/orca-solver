@@ -1,6 +1,6 @@
 //! AC-3 constraint propagation with priority queue (smallest domain first).
 //! Find which letters a slot still supports, then limit its crossings to them. The
-//! crossing slots drop words when their own turn comes, for all limits at once.
+//! crossing slots drop words when their own turn comes.
 
 use crate::constraint::{ConstraintGraph, Link};
 use orca_core::bitset::{bits, ALL_LETTERS};

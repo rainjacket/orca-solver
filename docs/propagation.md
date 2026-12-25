@@ -13,12 +13,8 @@ ones that fit those masks, except while limits are waiting to be applied.
 Limiting a cell, whether from a guess, a crossing, the grid's own letters or
 symmetry breaking, only narrows the mask, marks the position as waiting and queues
 the slot. If the mask already has no other letters, there is nothing to do. When the
-slot is dequeued, all its waiting positions are applied to its words together:
-
-- Positions with the fewest letters go first.
-- While at least 25% of blocks are nonempty, positions are applied one at a time.
-- After that, up to four positions share a pass over the nonempty blocks, which
-  leaves each block as soon as it is empty.
+slot is dequeued, its waiting positions are applied to its words, one after another.
+A position limited several times is applied only once.
 
 The queue takes the slot expected to have the fewest words. For a slot with waiting
 limits that is an estimate: its last count, times the share of letters kept at each

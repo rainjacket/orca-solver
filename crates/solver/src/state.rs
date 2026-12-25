@@ -12,7 +12,7 @@ pub(crate) use orca_core::grid::MAX_SLOT_LEN;
 /// Domain for a single slot: the letters each position may have, and the words that fit.
 ///
 /// Limiting a position only narrows its mask. The words it rules out are dropped later,
-/// for all waiting positions at once, by `apply_limits`.
+/// by `apply_limits`.
 #[derive(Debug, Clone)]
 pub struct SlotDomain {
     values: CandidateSet,
@@ -67,14 +67,9 @@ impl SlotDomain {
     /// Drop the words ruled out by the waiting limits. Returns how many there were.
     pub(crate) fn apply_limits(&mut self, list: &WordList) -> u32 {
         let before = self.values.count();
-        let mut limits = [(0, 0); MAX_SLOT_LEN];
-        let mut len = 0;
         for pos in bits(self.waiting.into()) {
-            limits[len] = (pos, self.letter_masks[pos]);
-            len += 1;
+            list.intersect_letter_union(pos, self.letter_masks[pos], &mut self.values);
         }
-        limits[..len].sort_unstable_by_key(|(_, allowed)| allowed.count_ones());
-        list.intersect_letter_unions(&limits[..len], &mut self.values);
         self.forget_limits();
         before - self.count()
     }

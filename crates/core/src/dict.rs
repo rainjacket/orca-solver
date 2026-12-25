@@ -3,7 +3,7 @@
 //! indexes for O(1) candidate filtering during constraint propagation.
 
 use crate::bitset::BitSet;
-use crate::domain::{CandidateSet, Union};
+use crate::domain::CandidateSet;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
@@ -146,27 +146,6 @@ impl WordList {
         let mut sources = [&[][..]; 6];
         let count = self.letter_sources(pos, allowed, &mut sources);
         domain.intersect_union(&sources, count)
-    }
-
-    /// Keep only the words with an allowed letter at each listed position. Fastest
-    /// with the most selective positions first.
-    pub fn intersect_letter_unions(&self, limits: &[(usize, u32)], domain: &mut CandidateSet) {
-        let mut limits = limits;
-        while let [(pos, allowed), rest @ ..] = limits {
-            if !domain.is_dense() {
-                break;
-            }
-            self.intersect_letter_union(*pos, *allowed, domain);
-            limits = rest;
-        }
-        const PER_PASS: usize = 4;
-        for limits in limits.chunks(PER_PASS) {
-            let mut unions: [Union; PER_PASS] = [([&[]; 6], 0); PER_PASS];
-            for ((sources, used), &(pos, allowed)) in unions.iter_mut().zip(limits) {
-                *used = self.letter_sources(pos, allowed, sources);
-            }
-            domain.intersect_unions(&unions[..limits.len()]);
-        }
     }
 
     /// Roughly how common the letters in a mask are at `pos`, for comparing masks at
@@ -651,37 +630,6 @@ mod union_tests {
                     before - reference.iter().map(|b| b.count_ones()).sum::<u32>()
                 );
                 assert_eq!(list.intersect_letter_union(pos, mask, &mut domain), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn limits_applied_together_match_one_at_a_time() {
-        let dict = dictionary();
-        let list = dict.lists.iter().flatten().next().unwrap();
-        let len = list.word_len();
-        let mut random = 123u32;
-        let mut next = || {
-            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
-            random >> 6
-        };
-        // Every word, then few enough that most blocks are empty.
-        for stride in [1, 1000] {
-            let mut start = BitSet::new(list.words.len());
-            (0..list.words.len())
-                .step_by(stride)
-                .for_each(|id| start.set(id));
-            for _ in 0..200 {
-                let limits: Vec<_> = (0..len).map(|pos| (pos, next())).collect();
-                let mut together = CandidateSet::new(start.clone());
-                let mut one_by_one = together.clone();
-                list.intersect_letter_unions(&limits, &mut together);
-                for &(pos, allowed) in &limits {
-                    list.intersect_letter_union(pos, allowed, &mut one_by_one);
-                }
-                assert_eq!(together.bits(), one_by_one.bits());
-                assert_eq!(together.count(), one_by_one.count());
-                assert!(together.iter().eq(one_by_one.iter()));
             }
         }
     }
