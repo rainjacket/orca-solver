@@ -9,6 +9,11 @@ use orca_core::grid::{Grid, SlotPos};
 use crate::state::{SlotDomain, SolverState, MAX_SLOT_LEN};
 use crate::word_lists::WordLists;
 
+/// Find a slot's letters by reading its words if it has at most this many. Unlike
+/// `few_words`, this ignores the size of the word list, because searching the bitsets for
+/// a letter usually stops early.
+const MAX_WORDS_TO_READ: u32 = 800;
+
 /// Propagate from the queued slots until nothing changes (AC-3). Returns false if some
 /// slot has no words left.
 ///
@@ -58,7 +63,7 @@ fn discover_crossing_letters(
     let domain = &mut state.domains[slot_id];
     let mut masks = domain.letter_masks;
     let candidates = domain.candidates();
-    if candidates.few_words() {
+    if candidates.count() <= MAX_WORDS_TO_READ {
         let len = list.word_len();
         masks[..len].copy_from_slice(&list.letters_used(candidates)[..len]);
     } else {
@@ -211,6 +216,29 @@ mod tests {
     }
 
     #[test]
+    fn letter_counts_match_the_words_on_both_sides_of_the_cutoff() {
+        let dict = words_in_order(26, 4097);
+        let list = dict.word_list(3).unwrap();
+        let cutoff = list.all.blocks().len();
+        for count in [1, cutoff, cutoff + 1, 4097] {
+            // Spread out, so that every position has several letters.
+            let words: Vec<_> = (0..count).map(|i| i * 4097 / count).collect();
+            let mut bits = BitSet::new(4097);
+            words.iter().for_each(|&word| bits.set(word));
+            let domain = SlotDomain::new(bits);
+            assert_eq!(domain.candidates().few_words(), count <= cutoff);
+            for pos in 0..3 {
+                let mut expected = [0; 26];
+                for &word in &words {
+                    expected[list.letters(word)[pos] as usize] += 1;
+                }
+                let counts = letter_counts_at(&domain, list, pos, ALL_LETTERS);
+                assert_eq!(counts, expected);
+            }
+        }
+    }
+
+    #[test]
     fn test_enforce_cell_symmetry() {
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let dict = open_square_dict();
@@ -255,7 +283,6 @@ mod tests {
                 masks.fill(ALL_LETTERS); // As after backtracking.
             }
             let domain = SlotDomain::new(words.clone());
-            assert!(!domain.candidates().few_words());
             for pos in 0..3 {
                 masks[pos] = witnesses[pos].letters(domain.candidates(), list, pos, masks[pos]);
                 assert_eq!(masks[pos], letters_at(&domain, list, pos));
@@ -381,18 +408,18 @@ mod tests {
 
     #[test]
     fn propagation_crosses_cutoff_and_restores_sibling_supports() {
-        let dict = words_in_order(9, 729);
+        let dict = words_in_order(11, 1331);
         let grid = Grid::parse("3 3\n...\n...\n...\n").unwrap();
         let (graph, lists, mut state) = set_up(&grid, &dict);
         assert!(initial_propagate(&mut state, &graph, &lists, &grid));
         let root = state.domains.clone();
         let list = dict.word_list(3).unwrap();
-        let cutoff = 3 * list.all.blocks().len();
-        for count in [600, cutoff + 1, cutoff, 1, cutoff, cutoff + 1, 600] {
+        let cutoff = MAX_WORDS_TO_READ as usize;
+        for count in [1200, cutoff + 1, cutoff, 1, cutoff, cutoff + 1, 1200] {
             state.push_level();
             state.save_domain(0);
             let mut subset = list.all.clone();
-            for word in count..729 {
+            for word in count..1331 {
                 subset.blocks_mut()[word / 64] &= !(1 << (word % 64));
             }
             state.domains[0].intersect(&subset);
@@ -413,7 +440,7 @@ mod tests {
             // A contradiction must leave nothing behind after backtracking.
             state.push_level();
             state.save_domain(0);
-            state.domains[0].intersect(&BitSet::new(729));
+            state.domains[0].intersect(&BitSet::new(1331));
             state.enqueue(0);
             assert!(!propagate(&mut state, &graph, &lists));
             state.pop_level();

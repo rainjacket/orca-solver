@@ -65,10 +65,11 @@ impl CandidateSet {
         self.count
     }
 
-    /// At most three words per block on average, counting empty blocks.
+    /// At most one word per block on average, counting empty blocks. For work that must
+    /// visit every block, which takes longer the more words the list has.
     #[inline]
     pub fn few_words(&self) -> bool {
-        self.count as usize <= 3 * self.bits.blocks().len()
+        self.count as usize <= self.bits.blocks().len()
     }
 
     /// Fewer than half of the blocks are nonempty.

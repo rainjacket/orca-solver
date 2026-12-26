@@ -28,7 +28,7 @@ cannot change the result, since every order reaches the same fixpoint.
 For each dequeued slot, apply its waiting limits, then discover the viable letters
 at its crossing positions and limit the crossing slots to them:
 
-- **Few words:** iterate the remaining word IDs once, accumulating letter masks for
+- **At most 800 words:** iterate the remaining word IDs once, accumulating letter masks for
   all crossing positions. This path refreshes the stored masks but does not update
   witnesses.
 - **More than that:** check only letters in the position's mask, and skip a
@@ -64,23 +64,25 @@ Tests compare grouped filters with independent per-letter unions, including
 every subset of each group with and without Q, singleton and complement masks,
 random cross-group masks, partial tail blocks, and shared lazy initialization.
 
-## Domain storage and two independent choices
+## Domain storage and choosing the fastest method
 
 `CandidateSet` owns a private bitset, cached count, and sorted nonempty-block
 index. Every mutation maintains all three; a snapshot restores them together.
 `SlotDomain` adds the snapshot-backed letter bounds. Propagation handles snapshot
 timing and scheduling, without choosing intersection kernels or updating indexes.
 
-Both choices are made in `CandidateSet`:
+Three rules pick the fastest method:
 
-| Question | If so | Otherwise |
-|---|---|---|
-| **Few words?** At most 3 per block of the slot's list, on average | Read the words | Combine bitsets |
-| **Few blocks?** Fewer than half are nonempty | Combine bitsets only at the nonempty blocks | Combine them at every block, which vectorizes |
+| Step | Rule | If so | Otherwise |
+|---|---|---|---|
+| Discover letters | At most 800 words | Read the words | Search the bitsets |
+| Count words per letter | At most 1 word per block of the slot's list, on average | Read the words | Combine bitsets |
+| Combine bitsets, to filter or count | Fewer than half of the blocks are nonempty | Visit only the nonempty blocks | Visit every block, which vectorizes |
 
-"Few words" decides how to discover letters and count words per letter. "Few blocks"
-decides how to filter and count. Searching for a supporting word always visits only
-nonempty blocks: it can stop at any block, so it would not vectorize anyway.
+Counting must visit every block, so its rule depends on the size of the list.
+Searching for a letter usually stops early, so a fixed number works for any list. The
+search always visits only nonempty blocks: it can stop at any block, so it would not
+vectorize anyway.
 
 Filtering fuses source unions, AND, and bit counting either way, and keeps the
 nonempty-block index exact.
