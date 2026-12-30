@@ -1,7 +1,6 @@
 //! Parallel search: threads work through a shared queue of partitions, splitting those that
 //! take long.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -56,7 +55,9 @@ struct WorkQueue {
 }
 
 struct QueueState {
-    waiting: VecDeque<PartitionSpec>,
+    /// A stack: searching what a split handed off before anything older keeps this from
+    /// growing for as long as the search runs.
+    waiting: Vec<PartitionSpec>,
     active: usize,
 }
 
@@ -64,7 +65,7 @@ impl WorkQueue {
     fn new(specs: Vec<PartitionSpec>) -> Self {
         WorkQueue {
             state: Mutex::new(QueueState {
-                waiting: specs.into(),
+                waiting: specs,
                 active: 0,
             }),
             changed: Condvar::new(),
@@ -80,7 +81,7 @@ impl WorkQueue {
     fn next(&self) -> Option<(PartitionSpec, ActiveGuard<'_>)> {
         let mut state = self.lock();
         loop {
-            if let Some(spec) = state.waiting.pop_front() {
+            if let Some(spec) = state.waiting.pop() {
                 state.active += 1;
                 return Some((spec, ActiveGuard(self)));
             }
@@ -267,6 +268,22 @@ mod tests {
         let seq_set: HashSet<&str> = seq_solutions.iter().map(|s| s.grid_text.as_str()).collect();
         let par_set: HashSet<&str> = par_solutions.iter().map(|s| s.grid_text.as_str()).collect();
         assert_eq!(seq_set, par_set);
+    }
+
+    #[test]
+    fn split_partitions_are_searched_before_older_ones() {
+        let spec = |name: &str| PartitionSpec {
+            grid_text: String::new(),
+            seed_desc: name.to_string(),
+        };
+        let queue = WorkQueue::new(vec![spec("original")]);
+        queue.add(vec![spec("shallow child"), spec("deep child")]);
+        let next = || queue.next().unwrap().0.seed_desc;
+        assert_eq!(
+            [next(), next(), next()],
+            ["deep child", "shallow child", "original"]
+        );
+        assert!(queue.next().is_none());
     }
 
     #[test]
